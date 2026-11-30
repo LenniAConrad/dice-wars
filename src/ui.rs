@@ -313,13 +313,16 @@ pub(crate) fn toolbar_contains(m: Vec2) -> bool {
 const PANEL_W: f32 = 312.0;
 const ROW_Y: f32 = 150.0; // first option row, below the theme swatches
 const ROW_H: f32 = 44.0;
-const ROWS: [(&str, &[&str]); 5] = [
+const ROWS: [(&str, &[&str]); 6] = [
     ("SOUND", &["FULL", "HALF", "OFF"]),
     ("GAME SPEED", &["1x", "2x", "4x"]),
     ("WIN CHANCES", &["SHOW", "HIDE"]),
     ("COLOR ASSIST", &["OFF", "ON"]),
     ("MOTION", &["FULL", "LESS"]),
+    // 60 suits most screens; 120 is smoother on fast ones, 30 saves battery
+    ("FRAME RATE", &["30", "60", "120"]),
 ];
+const FRAME_RATES: [u32; 3] = [30, 60, 120];
 
 fn r_panel() -> Rect {
     Rect::new(
@@ -365,7 +368,11 @@ fn option_selected(settings: &Settings, row: usize) -> usize {
         },
         2 => (!settings.chances) as usize,
         3 => settings.colorblind as usize,
-        _ => settings.reduced_motion as usize,
+        4 => settings.reduced_motion as usize,
+        _ => FRAME_RATES
+            .iter()
+            .position(|&f| f == settings.fps)
+            .unwrap_or(1),
     }
 }
 
@@ -381,9 +388,13 @@ fn set_option(settings: &mut Settings, row: usize, k: usize) {
             settings.colorblind = k == 1;
             COLORBLIND.store(settings.colorblind, Ordering::Relaxed);
         }
-        _ => {
+        4 => {
             settings.reduced_motion = k == 1;
             REDUCED_MOTION.store(settings.reduced_motion, Ordering::Relaxed);
+        }
+        _ => {
+            settings.fps = FRAME_RATES[k.min(2)];
+            engine::set_frame_rate(settings.fps);
         }
     }
 }

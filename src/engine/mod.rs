@@ -215,6 +215,8 @@ struct Runtime {
     dt: f32,
     frames: usize,
     frame_limit: Option<usize>,
+    // frames per second while the window has focus (30, 60 or 120)
+    frame_rate: u32,
     capture: Option<String>,
     headless: bool,
     capture_frames: Vec<usize>,
@@ -301,6 +303,7 @@ pub fn init(title: &str, width: usize, height: usize) -> Result<(), String> {
         dt: 1.0 / 60.0,
         frames: 0,
         frame_limit,
+        frame_rate: 60,
         capture,
         headless,
         capture_frames,
@@ -344,6 +347,16 @@ pub fn mouse_wheel() -> (f32, f32) {
 }
 pub fn input_changed() -> bool {
     read(true, |r| r.input_dirty)
+}
+/// How many frames per second to draw while the window has focus (unfocused
+/// windows stay at 15). Headless runs are not paced and keep a fixed
+/// 1/60 s step, so tests and captures do not depend on it.
+pub fn set_frame_rate(fps: u32) {
+    RUNTIME.with(|r| {
+        if let Some(r) = r.borrow_mut().as_mut() {
+            r.frame_rate = fps.clamp(15, 240);
+        }
+    });
 }
 /// Frames presented so far; lets per-frame animation state step once per frame.
 pub fn frame_index() -> usize {
@@ -1052,7 +1065,7 @@ pub fn next_frame() -> bool {
             return false;
         }
         let period = Duration::from_secs_f64(if r.input.focused {
-            1.0 / 60.0
+            1.0 / r.frame_rate as f64
         } else {
             1.0 / 15.0
         });
@@ -1098,6 +1111,7 @@ pub fn next_frame() -> bool {
         if output_size != (r.presentation.width, r.presentation.height) {
             r.presentation = raster::Surface::new(output_size.0, output_size.1);
             r.previous_raster.clear();
+            r.surface.forget_resolved();
         }
         !r.input.closed
     })

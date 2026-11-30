@@ -127,6 +127,9 @@ The two buttons at the top right of every screen are a quick sound toggle and
   color vision (protanopia and deuteranopia), plus an owner symbol on every
   dice badge.
 - **Motion** (`F8`): *Less* removes shaking, bouncing, sliding and fades.
+- **Frame rate**: 60 frames per second suits most screens. *120* is smoother
+  on a fast (120 Hz or more) screen; *30* uses less battery. The game plays at
+  the same pace either way.
 
 Everything works without a mouse. On menus and in lobbies, `Tab` and
 `Shift+Tab` move between controls, the arrow keys jump to the nearest one in

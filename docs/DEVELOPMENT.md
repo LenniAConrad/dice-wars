@@ -93,6 +93,7 @@ All hooks are environment variables read at startup.
 | `DW_PORT=n` | game port (LAN discovery uses n + 1) |
 | `DW_DICE_SEED=n` | pin the dice and bot choices (headless runs only) |
 | `DW_FULL_LAYERS=1` | repaint cached layers in full instead of by region |
+| `DW_FULL_COMPARE=1` | turn off damage tracking: copy whole layers and compare whole frames |
 | `DW_SIM=n` | play n bot-only games without rendering and print win rates by seat and difficulty (`DW_SIM_PLAYERS=2,4,8`, `DW_SIM_DIFF=hard,normal`, `DW_SIM_SEED`, `DW_SIM_MAP=l-i`) |
 | `DW_TEST_HOST`, `DW_TEST_JOIN="addr code"` | open a host lobby or join one at startup (network tests); `addr` may be `relay://host:port` |
 
@@ -105,8 +106,9 @@ DW_HEADLESS=1 DW_FORBID_WINDOW=1 XDG_DATA_HOME="$(mktemp -d)" \
 
 ## Performance
 
-- Input is polled at up to 60 Hz; animated frames are capped at 60 fps and
-  unfocused windows drop to 15 Hz. Quiet menus and idle turns reuse the last
+- Input is polled and animated frames are drawn at the FRAME RATE setting
+  (30, 60 or 120 per second; 60 by default), and unfocused windows drop to
+  15 Hz. Headless runs ignore it (unpaced, fixed 1/60 s steps). Quiet menus and idle turns reuse the last
   frame.
 - The raster is never below the window's resolution. Edges are anti-aliased
   analytically: triangles get per-edge coverage (shapes built from several
@@ -117,6 +119,14 @@ DW_HEADLESS=1 DW_FORBID_WINDOW=1 XDG_DATA_HOME="$(mktemp -d)" \
   those tiles are uploaded to the X server, and the server round trip
   overlaps the next frame's rendering. Windows and macOS present the whole
   frame.
+- Damage tracking: every surface stamps the 64×32 tiles it writes with a
+  shared clock. Copying the same opaque layer as last frame restores only
+  the tiles either side wrote since (what was drawn over it, and what changed
+  in it), and the resolve compares only tiles written since the last
+  resolve. This roughly halves the work per animated frame (a bot turn at
+  930×820: about 2.7 ms to 1.45 ms; a 4K battle: about 5.8 ms to 3.1 ms).
+  `scripts/audit-ui.py` checks frame by frame that the picture is identical
+  with `DW_FULL_COMPARE=1`.
 - The map, status panel, menu art, dice and shadows are cached. The map is
   one cached layer made of per-land parts: a capture fade, a lifted stack,
   hover or selection repaints only the affected lands' regions (clipped),
@@ -125,8 +135,8 @@ DW_HEADLESS=1 DW_FORBID_WINDOW=1 XDG_DATA_HOME="$(mktemp -d)" \
   into at most six boxes, each repainted on its own, and the board skips
   hexes and lands outside the box being repainted (`engine::clip_rect`).
   This took the slowest bot-turn frame from about 16 ms to about 9 ms.
-- At 3840×2160 a bot turn averages about 6 ms per frame and the menu about
-  7 ms (headless, one thread, before the upload to the display).
+- At 3840×2160 a battle averages about 3 ms per frame (headless, one
+  thread, before the upload to the display).
 - Triangles rasterize only their covered span per row and copy opaque runs
   directly. This cut a full board redraw from about 17 ms to about 6 ms and
   removed most frames over 16.7 ms while bots play.

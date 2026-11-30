@@ -193,6 +193,7 @@ impl App {
         apply_local_colors(settings.color);
         set_theme(settings.theme);
         REDUCED_MOTION.store(settings.reduced_motion, Ordering::Relaxed);
+        engine::set_frame_rate(settings.fps);
         if std::env::var("DW_EXPORT_ICON").is_ok() {
             export_icon();
         }

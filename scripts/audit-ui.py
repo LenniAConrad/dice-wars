@@ -63,12 +63,32 @@ with tempfile.TemporaryDirectory(prefix="dice-wars-audit-") as data:
     # full repaint gives (dice pinned so both runs play the same game).
     for frames in ("61", "157", "263", "389"):
         for mode in ("partial", "full"):
-            extra = {"DW_FULL_LAYERS": "1"} if mode == "full" else {}
+            extra = {"DW_FULL_LAYERS": "1", "DW_FULL_COMPARE": "1"} if mode == "full" else {}
             render(f"layers-{mode}-{frames}", DW_AUTOSTART="1", DW_TEST_AUTOEND="1",
                    DW_DICE_SEED="7", DW_FRAME_LIMIT=frames, **extra)
         with Image.open(out / f"layers-partial-{frames}.png") as partial, \
                 Image.open(out / f"layers-full-{frames}.png") as full:
             assert partial.tobytes() == full.tobytes(), f"partial board repaint differs at frame {frames}"
+    # Damage tracking (only written tiles are restored, compared and
+    # presented) must show every frame exactly as full copies and full
+    # comparisons do: supersampled and native rasters, bots playing, the menu
+    # under a moving pointer, and a theme switch.
+    shots = ",".join(str(f) for f in range(2, 400, 9))
+    hover = ";".join(f"{i}:move:{300 + (i * 37) % 500}:{200 + (i * 53) % 500}" for i in range(1, 120))
+    damage_cases = [
+        ("bots", {"DW_AUTOSTART": "1", "DW_TEST_AUTOEND": "1", "DW_DICE_SEED": "7"}),
+        ("menu", {"DW_INPUT": hover + ";60:key:F10"}),
+    ]
+    for size in ("930x820", "1920x1080"):
+        for case, switches in damage_cases:
+            for mode in ("tracked", "full"):
+                extra = {"DW_FULL_LAYERS": "1", "DW_FULL_COMPARE": "1"} if mode == "full" else {}
+                render(f"damage-{case}-{size}-{mode}", DW_SIZE=size, DW_FRAME_LIMIT="400",
+                       DW_CAPTURE_FRAMES=shots, **switches, **extra)
+            for frame in shots.split(","):
+                with Image.open(out / f"damage-{case}-{size}-tracked-{frame}.png") as a, \
+                        Image.open(out / f"damage-{case}-{size}-full-{frame}.png") as b:
+                    assert a.tobytes() == b.tobytes(), f"damage tracking differs: {case} {size} frame {frame}"
     # MAP: LARGE plus ISLANDS regenerate the preview.
     render("map-options", DW_FRAME_LIMIT="6", DW_CAPTURE_FRAMES="1", DW_INPUT="2:click:370:576;3:click:460:576")
     with Image.open(out / "map-options-1.png") as before, Image.open(out / "map-options.png") as after:
@@ -207,4 +227,4 @@ with tempfile.TemporaryDirectory(prefix="dice-wars-audit-") as data:
                                                 before.getpixel((499, 143)))) <= 2, "uneven star fill"
         with Image.open(out / f"{scene}-3.png") as saved, Image.open(out / f"{scene}-4.png") as hovered:
             assert saved.getpixel((842, 170)) != hovered.getpixel((842, 170)), "delete hover invisible"
-    print(f"Verified 60 scenes, map options, keyboard navigation, first-game tips, saving and continuing, partial board repaints, the host lobby, the record card, replay battle layout, menu cache refresh, white non-target territories and hover feedback in both themes, bookmark states, native output resolution, immediate theme switching, and GIF orientation. Screenshots: {out}")
+    print(f"Verified 60 scenes, map options, keyboard navigation, first-game tips, saving and continuing, partial board repaints, damage tracking frame by frame, the host lobby, the record card, replay battle layout, menu cache refresh, white non-target territories and hover feedback in both themes, bookmark states, native output resolution, immediate theme switching, and GIF orientation. Screenshots: {out}")

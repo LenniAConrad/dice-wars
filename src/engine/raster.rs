@@ -1,6 +1,28 @@
 use super::{vec2, Camera2D, Color, Font, Vec2};
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Damage is tracked per tile of 64 x 32 pixels (the resolve's tile size).
+const TW: usize = 64;
+const TH: usize = 32;
+
+// Every surface stamps the tiles it writes with the current value of one
+// shared clock. `mark` returns a point in time: a tile stamped after it has
+// been written since. Two surfaces can then tell which tiles may differ
+// without comparing pixels.
+static CLOCK: AtomicU64 = AtomicU64::new(1);
+static SURFACE_IDS: AtomicU64 = AtomicU64::new(1);
+fn mark() -> u64 {
+    CLOCK.fetch_add(1, Ordering::Relaxed)
+}
+/// `DW_FULL_COMPARE=1` turns off damage tracking: every opaque blit copies
+/// the whole layer and every resolve compares the whole frame. The
+/// screenshot audit checks both ways give identical pictures.
+fn damage_tracking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DW_FULL_COMPARE").is_none())
+}
 
 /// (x0, y0, x1, y1) in pixels, end-exclusive.
 type PixelRect = (usize, usize, usize, usize);
@@ -8,6 +30,8 @@ type PixelRect = (usize, usize, usize, usize);
 pub(super) struct Surface {
     pub width: usize,
     pub height: usize,
+    // Read freely; anything that writes pixels outside the drawing calls
+    // must also `stamp` the tiles it changed (see damage tracking below).
     pub pixels: Vec<u8>,
     opaque: bool,
     painted_bounds: Cell<(usize, usize, usize, usize)>,
@@ -18,6 +42,15 @@ pub(super) struct Surface {
     // Drawing is limited to this rectangle (x0, y0, x1, y1); partial layer
     // updates use it to repaint one region of a cached picture.
     clip: (usize, usize, usize, usize),
+    // When each tile was last written (see CLOCK).
+    stamps: Vec<Cell<u64>>,
+    id: u64,
+    // The opaque layer last copied in whole or restored, and when: tiles
+    // neither surface wrote since then still hold the layer's pixels, so the
+    // next copy of the same layer only restores the others.
+    base: Option<(u64, u64)>,
+    // When this raster was last resolved; None forces a full comparison.
+    resolved_at: Option<u64>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Transform {
@@ -97,20 +130,23 @@ impl Surface {
         previous: &mut Vec<u8>,
     ) -> Vec<(usize, usize, usize, usize)> {
         self.settle();
+        // Only tiles written since the last resolve can differ from it.
+        let touched = self.touched_since(self.resolved_at);
+        self.resolved_at = Some(mark());
         if (self.width, self.height) == (output.width, output.height) {
             // Native-resolution raster: the presented frame is the previous
             // one, so compare against it and copy only the changed tiles.
             previous.clear();
             previous.shrink_to_fit();
-            return self.copy_changed_into(output);
+            return self.copy_changed_into(output, &touched);
         }
         if previous.len() != self.pixels.len() {
             self.resolve_into(output);
             previous.clone_from(&self.pixels);
             return vec![(0, 0, output.width, output.height)];
         }
-        let columns = self.width.div_ceil(64);
-        let mut dirty = vec![false; columns * self.height.div_ceil(32)];
+        let columns = self.width.div_ceil(TW);
+        let mut dirty = vec![false; columns * self.height.div_ceil(TH)];
         let stride = self.width * 4;
         for (y, (current, prior)) in self
             .pixels
@@ -118,17 +154,24 @@ impl Surface {
             .zip(previous.chunks_exact_mut(stride))
             .enumerate()
         {
+            let band = &touched[y / TH * columns..(y / TH + 1) * columns];
+            if !band.contains(&true) {
+                continue;
+            }
             // Most animation rows are identical. One wide comparison replaces
             // up to dozens of tiny comparisons per unchanged row.
             if current == prior {
                 continue;
             }
             for (x, (current, prior)) in current
-                .chunks(64 * 4)
-                .zip(prior.chunks_mut(64 * 4))
+                .chunks(TW * 4)
+                .zip(prior.chunks_mut(TW * 4))
                 .enumerate()
             {
-                let tile = y / 32 * columns + x;
+                let tile = y / TH * columns + x;
+                if !touched[tile] {
+                    continue;
+                }
                 if dirty[tile] || current != prior {
                     dirty[tile] = true;
                     prior.copy_from_slice(current);
@@ -168,9 +211,11 @@ impl Surface {
         }
         regions
     }
-    fn copy_changed_into(&self, output: &mut Self) -> Vec<(usize, usize, usize, usize)> {
-        const TW: usize = 64;
-        const TH: usize = 32;
+    fn copy_changed_into(
+        &self,
+        output: &mut Self,
+        touched: &[bool],
+    ) -> Vec<(usize, usize, usize, usize)> {
         let columns = self.width.div_ceil(TW);
         let mut dirty = vec![false; columns * self.height.div_ceil(TH)];
         let stride = self.width * 4;
@@ -180,7 +225,8 @@ impl Surface {
             .zip(output.pixels.chunks_exact_mut(stride))
             .enumerate()
         {
-            if current == shown {
+            let band = &touched[y / TH * columns..(y / TH + 1) * columns];
+            if !band.contains(&true) || current == shown {
                 continue;
             }
             for (x, (current, shown)) in current
@@ -188,7 +234,7 @@ impl Surface {
                 .zip(shown.chunks_mut(TW * 4))
                 .enumerate()
             {
-                if current != shown {
+                if touched[y / TH * columns + x] && current != shown {
                     dirty[y / TH * columns + x] = true;
                     shown.copy_from_slice(current);
                 }
@@ -393,7 +439,33 @@ impl Surface {
         debug_assert!(source.pending.is_none(), "blit from an unsettled surface");
         if source.opaque {
             self.pending = None;
-            self.pixels.copy_from_slice(&source.pixels);
+            let since = self.base.filter(|&(id, _)| id == source.id).map(|(_, t)| t);
+            let mine = self.touched_since(since);
+            let theirs = source.touched_since(since);
+            let columns = self.columns();
+            if mine.iter().zip(&theirs).filter(|(a, b)| **a || **b).count() * 2 > mine.len() {
+                self.pixels.copy_from_slice(&source.pixels);
+                self.stamp_all();
+            } else {
+                // Restore only the tiles either side wrote since the last copy.
+                let stride = self.width * 4;
+                for (tile, _) in mine
+                    .iter()
+                    .zip(&theirs)
+                    .enumerate()
+                    .filter(|(_, (a, b))| **a || **b)
+                {
+                    let (tx, ty) = (tile % columns, tile / columns);
+                    let (x0, x1) = (tx * TW * 4, ((tx + 1) * TW).min(self.width) * 4);
+                    for y in ty * TH..((ty + 1) * TH).min(self.height) {
+                        let row = y * stride;
+                        self.pixels[row + x0..row + x1]
+                            .copy_from_slice(&source.pixels[row + x0..row + x1]);
+                    }
+                    self.stamps[tile].set(CLOCK.load(Ordering::Relaxed));
+                }
+            }
+            self.base = Some((source.id, mark()));
             self.opaque = true;
             self.painted_bounds.set((0, 0, self.width, self.height));
             return;
@@ -453,7 +525,47 @@ impl Surface {
             glyphs: HashMap::new(),
             pending: None,
             clip: (0, 0, width, height),
+            stamps: (0..width.div_ceil(TW) * height.div_ceil(TH))
+                .map(|_| Cell::new(0))
+                .collect(),
+            id: SURFACE_IDS.fetch_add(1, Ordering::Relaxed),
+            base: None,
+            resolved_at: None,
         }
+    }
+    fn columns(&self) -> usize {
+        self.width.div_ceil(TW)
+    }
+    /// Records a write to every tile overlapping the rectangle.
+    fn stamp(&self, x0: usize, y0: usize, x1: usize, y1: usize) {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let now = CLOCK.load(Ordering::Relaxed);
+        let columns = self.columns();
+        for ty in y0 / TH..=(y1 - 1) / TH {
+            for tx in x0 / TW..=(x1 - 1) / TW {
+                self.stamps[ty * columns + tx].set(now);
+            }
+        }
+    }
+    fn stamp_all(&self) {
+        let now = CLOCK.load(Ordering::Relaxed);
+        for s in &self.stamps {
+            s.set(now);
+        }
+    }
+    /// Tiles written since `since` (all of them for None).
+    fn touched_since(&self, since: Option<u64>) -> Vec<bool> {
+        match since {
+            Some(t) if damage_tracking() => self.stamps.iter().map(|s| s.get() > t).collect(),
+            _ => vec![true; self.stamps.len()],
+        }
+    }
+    /// The presented frame no longer matches the last resolve (it was
+    /// replaced): compare everything next time.
+    pub fn forget_resolved(&mut self) {
+        self.resolved_at = None;
     }
     /// Limits drawing to a rectangle, or lifts the limit with None.
     pub fn set_clip(&mut self, clip: Option<(usize, usize, usize, usize)>) {
@@ -514,6 +626,7 @@ impl Surface {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        self.stamp(x0, y0, x1, y1);
         let word = u32::from_ne_bytes(c);
         for y in y0..y1 {
             let row = &mut self.pixels[(y * self.width + x0) * 4..(y * self.width + x1) * 4];
@@ -551,6 +664,7 @@ impl Surface {
         let (a, b, c, d) = self.painted_bounds.get();
         self.painted_bounds
             .set((a.min(x0), b.min(y0), c.max(x1), d.max(y1)));
+        self.stamp(x0, y0, x1, y1);
     }
     pub fn rect(&mut self, a: Vec2, b: Vec2, color: Color) {
         self.settle();
@@ -869,6 +983,8 @@ mod tests {
             for (x, y) in [(63, 31), (64, 32), (sw - 1, sh - 1), (0, 0)] {
                 let i = (y * sw + x) * 4;
                 source.pixels[i..i + 4].copy_from_slice(&[5, 71, 143, 255]);
+                // direct pixel writes must record their damage
+                source.stamp(x, y, x + 1, y + 1);
                 source.resolve_changed_into(&mut partial, &mut prior);
                 let mut full = Surface::new(ow, oh);
                 source.resolve_into(&mut full);
@@ -991,5 +1107,36 @@ mod tests {
             [super::super::WHITE; 3],
         );
         assert_eq!(s.pixels.len(), 256);
+    }
+    #[test]
+    fn repeated_layer_copies_restore_exactly_what_changed() {
+        let red = Color::new(1.0, 0.0, 0.0, 1.0);
+        let blue = Color::new(0.0, 0.0, 1.0, 1.0);
+        let mut layer = Surface::new(300, 200);
+        layer.clear(Color::new(0.2, 0.4, 0.6, 1.0));
+        layer.settle();
+        let mut screen = Surface::new(300, 200);
+        let mut output = Surface::new(300, 200);
+        for frame in 0..4 {
+            screen.blit(&layer);
+            assert!(
+                screen.pixels == layer.pixels,
+                "frame {frame}: copy differs from the layer"
+            );
+            // something drawn over the layer this frame, somewhere else each time
+            let x = 20.0 + frame as f32 * 60.0;
+            screen.rect(vec2(x, 30.0), vec2(x + 40.0, 90.0), red);
+            // the layer itself changes in one spot
+            layer.set_clip(Some((200, 100 + frame * 20, 260, 120 + frame * 20)));
+            layer.clear(blue);
+            layer.settle();
+            layer.set_clip(None);
+            // the presented frame follows only through written tiles
+            screen.resolve_changed_into(&mut output, &mut Vec::new());
+            assert!(
+                output.pixels == screen.pixels,
+                "frame {frame}: presented frame is stale"
+            );
+        }
     }
 }

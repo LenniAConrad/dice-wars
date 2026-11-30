@@ -1,3 +1,13 @@
+# Dice Wars v1.8.1
+
+Lighter on your computer, and a frame-rate setting.
+
+- **Frame rate setting**: Settings → FRAME RATE offers 30, 60 (the default) or 120 frames per second. 120 is smoother on fast screens, 30 saves battery; the game plays at the same pace either way.
+- **About half the work per frame**: the game now redraws only the parts of the screen that changed, so animations, bot turns and menus use roughly 45% less CPU (a bot turn at the default size went from about 2.7 ms to 1.45 ms per frame; a 4K battle from 5.8 ms to 3.1 ms). Laptops stay cooler and batteries last longer. Nothing looks different.
+- **For developers**: `DW_FULL_COMPARE=1` turns this off, and the screenshot audit checks frame by frame that both ways show the same picture.
+
+---
+
 # Dice Wars v1.8.0
 
 Game summary, continue, map options, stronger bots and internet play.

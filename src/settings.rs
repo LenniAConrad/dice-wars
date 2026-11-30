@@ -93,6 +93,7 @@ pub(crate) struct Settings {
     pub(crate) colorblind: bool, // alternative palette + shape badges on the map
     pub(crate) color: usize,     // which palette color the human plays as
     pub(crate) speed: f32,       // game speed multiplier (1x / 2x / 4x)
+    pub(crate) fps: u32,         // frame rate: 30, 60 or 120
     pub(crate) reduced_motion: bool,
     pub(crate) theme: usize,        // index into theme::THEMES
     pub(crate) teams: bool,         // team mode on/off
@@ -162,6 +163,7 @@ fn parse_settings(txt: &str) -> Settings {
         colorblind: false,
         color: 0,
         speed: 1.0,
+        fps: 60,
         theme: 0,
         reduced_motion: false,
         teams: false,
@@ -194,6 +196,13 @@ fn parse_settings(txt: &str) -> Settings {
                     "2" => 2.0,
                     "4" => 4.0,
                     _ => 1.0,
+                }
+            }
+            (Some("fps"), Some(v)) => {
+                s.fps = match v {
+                    "30" => 30,
+                    "120" => 120,
+                    _ => 60,
                 }
             }
             (Some("reducedmotion"), Some(v)) => s.reduced_motion = v == "1",
@@ -246,7 +255,7 @@ pub(crate) fn save_settings(s: &Settings) {
     let _ = write_atomic(
         &data_file(SETTINGS_FILE),
         &format!(
-            "chances {}\nmuted {}\ncolorblind {}\ncolor {}\nspeed {}\ndark {}\nteams {}\nteamcount {}\nteamhvb {}\nteammine {}\nteambridge {}\nteamff {}\nname {}\nlastaddr {}\nrelay {}\nplayers {}\ndifficulty {}\nreducedmotion {}\nquiet {}\ntheme {}\nrecord {} {} {} {} {} {}\ntutorial {}\nmap {}\n",
+            "chances {}\nmuted {}\ncolorblind {}\ncolor {}\nspeed {}\ndark {}\nteams {}\nteamcount {}\nteamhvb {}\nteammine {}\nteambridge {}\nteamff {}\nname {}\nlastaddr {}\nrelay {}\nplayers {}\ndifficulty {}\nreducedmotion {}\nquiet {}\ntheme {}\nrecord {} {} {} {} {} {}\ntutorial {}\nmap {}\nfps {}\n",
             s.chances as u8,
             s.muted as u8,
             s.colorblind as u8,
@@ -274,7 +283,8 @@ pub(crate) fn save_settings(s: &Settings) {
             s.played[2],
             s.won[2],
             s.tutorial_done as u8,
-            s.map
+            s.map,
+            s.fps
         ),
     );
 }
@@ -334,6 +344,7 @@ mod tests {
         s.difficulty = 2;
         s.played = [3, 7, 1];
         s.won = [2, 4, 0];
+        s.fps = 120;
         save_settings(&s);
         save_settings(&s); // replacing an existing file works too
         let l = load_settings();
@@ -393,5 +404,10 @@ mod tests {
         assert_eq!(parse_settings("").relay, "");
         assert_eq!(parse_settings("relay [::1]:7780/x\n").relay, "[::1]:7780x");
         assert_eq!((l.players, l.difficulty), (5, 2));
+        assert_eq!(l.fps, 120);
+        // only the offered rates load; anything else (or nothing) is 60
+        assert_eq!(parse_settings("fps 30\n").fps, 30);
+        assert_eq!(parse_settings("fps 75\n").fps, 60);
+        assert_eq!(parse_settings("").fps, 60);
     }
 }
