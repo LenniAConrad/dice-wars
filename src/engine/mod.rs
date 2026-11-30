@@ -449,6 +449,32 @@ fn paint(f: impl FnOnce(&mut raster::Surface, raster::Transform)) {
         }
     });
 }
+/// The area drawing is currently limited to, in drawing coordinates, or
+/// None when it is not limited. A cached layer repainting a few regions
+/// runs its drawing once per region; skipping what lies outside keeps each
+/// pass cheap. Callers must only skip shapes that lie wholly outside it.
+pub fn clip_rect() -> Option<Rect> {
+    RUNTIME.with(|r| {
+        let guard = r.borrow();
+        let r = guard.as_ref()?;
+        let cam = r.camera.as_ref();
+        let target = cam.and_then(|c| c.render_target.as_ref())?;
+        let surface = target.texture.surface.borrow();
+        let (x0, y0, x1, y1) = surface.clip()?;
+        let t = raster::Transform::camera(
+            cam,
+            surface.width,
+            surface.height,
+            surface.width,
+            surface.height,
+        );
+        let a = t.unpoint(vec2(x0 as f32, y0 as f32));
+        let b = t.unpoint(vec2(x1 as f32, y1 as f32));
+        let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+        let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    })
+}
 pub fn clear_background(c: Color) {
     paint(|s, _| s.clear(c));
 }
@@ -625,14 +651,54 @@ pub fn draw_text_ex(text: &str, x: f32, y: f32, params: TextParams<'_>) {
 
 /// Cache a static layer at the current render resolution. Animation callers change the key.
 pub fn cached_layer(id: u8, key: u64, draw: impl FnOnce()) {
-    cached_layer_parts(id, key, &[], draw);
+    // Without parts a layer is only ever repainted whole, in one call.
+    let mut draw = Some(draw);
+    cached_layer_parts(id, key, &[], || {
+        if let Some(draw) = draw.take() {
+            draw()
+        }
+    });
+}
+
+/// Groups changed regions (pixel boxes) into a few boxes to repaint. Two
+/// boxes merge when their union covers no more than the two apart; past
+/// `MAX_REPAINT_BOXES` the pair whose union adds the least merges. Scattered
+/// changes (reinforcements land all over the map) then repaint a handful of
+/// small boxes instead of one box spanning the whole layer.
+const MAX_REPAINT_BOXES: usize = 6;
+type PixelBox = (usize, usize, usize, usize);
+fn repaint_boxes(mut boxes: Vec<PixelBox>) -> Vec<PixelBox> {
+    let area = |b: PixelBox| (b.2 - b.0) * (b.3 - b.1);
+    let union = |a: PixelBox, b: PixelBox| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
+    loop {
+        // the pair whose union adds the least area beyond the two boxes
+        let mut best: Option<(usize, usize, isize)> = None;
+        for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                let extra = area(union(boxes[i], boxes[j])) as isize
+                    - area(boxes[i]) as isize
+                    - area(boxes[j]) as isize;
+                if best.is_none_or(|(_, _, e)| extra < e) {
+                    best = Some((i, j, extra));
+                }
+            }
+        }
+        match best {
+            // a repaint call has a fixed cost, so merge whenever it is about free
+            Some((i, j, extra)) if extra <= 0 || boxes.len() > MAX_REPAINT_BOXES => {
+                let b = boxes.swap_remove(j);
+                boxes[i] = union(boxes[i], b);
+            }
+            _ => return boxes,
+        }
+    }
 }
 
 /// A cached layer made of independently changing parts. `key` covers what
 /// affects the whole picture; each part has its own key and the region it
 /// can touch (in drawing coordinates). When only some part keys change, just
 /// their regions (old and new) are repainted: `draw` runs clipped to them.
-pub fn cached_layer_parts(id: u8, key: u64, parts: &[(u64, Rect)], draw: impl FnOnce()) {
+pub fn cached_layer_parts(id: u8, key: u64, parts: &[(u64, Rect)], mut draw: impl FnMut()) {
     use std::hash::{Hash, Hasher};
     let (camera, target, redraw, full_key) = RUNTIME.with(|r| {
         let mut guard = r.borrow_mut();
@@ -668,21 +734,24 @@ pub fn cached_layer_parts(id: u8, key: u64, parts: &[(u64, Rect)], draw: impl Fn
             zoom: vec2(2.0 / r.input.size.0 as f32, 2.0 / r.input.size.1 as f32),
             render_target: None,
         });
-        // None: reuse as is; Some(None): repaint all; Some(Some(rect)): repaint a region
-        let redraw = match &cached {
-            None => Some(None),
+        // None: reuse as is; Some([None]): repaint all; Some([Some(rect), ...]): repaint regions
+        let redraw: Option<Vec<Option<PixelBox>>> = match &cached {
+            None => Some(vec![None]),
             Some(_) => {
                 let old = r.layer_parts.get(&id);
                 let t = raster::Transform::camera(Some(&layer_camera), w, h, w, h);
-                let mut region: Option<(f32, f32, f32, f32)> = None;
+                let mut changed: Vec<PixelBox> = Vec::new();
                 let mut grow = |rect: Rect| {
                     let a = t.point(vec2(rect.x, rect.y));
                     let b = t.point(vec2(rect.x + rect.w, rect.y + rect.h));
                     let (x0, y0, x1, y1) = (a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
-                    region = Some(match region {
-                        Some((u0, v0, u1, v1)) => (u0.min(x0), v0.min(y0), u1.max(x1), v1.max(y1)),
-                        None => (x0, y0, x1, y1),
-                    });
+                    let rx0 = (x0.floor() - 2.0).max(0.0) as usize;
+                    let ry0 = (y0.floor() - 2.0).max(0.0) as usize;
+                    let rx1 = ((x1.ceil() + 2.0).max(0.0) as usize).min(w);
+                    let ry1 = ((y1.ceil() + 2.0).max(0.0) as usize).min(h);
+                    if rx0 < rx1 && ry0 < ry1 {
+                        changed.push((rx0, ry0, rx1, ry1));
+                    }
                 };
                 for (i, &(k, rect)) in parts.iter().enumerate() {
                     match old.and_then(|o| o.get(i)) {
@@ -694,22 +763,15 @@ pub fn cached_layer_parts(id: u8, key: u64, parts: &[(u64, Rect)], draw: impl Fn
                         None => grow(rect),
                     }
                 }
-                match region {
-                    None => None,
-                    Some((x0, y0, x1, y1)) => {
-                        let rx0 = (x0.floor() - 2.0).max(0.0) as usize;
-                        let ry0 = (y0.floor() - 2.0).max(0.0) as usize;
-                        let rx1 = ((x1.ceil() + 2.0).max(0.0) as usize).min(w);
-                        let ry1 = ((y1.ceil() + 2.0).max(0.0) as usize).min(h);
-                        if rx0 >= rx1 || ry0 >= ry1 {
-                            None
-                        } else if (rx1 - rx0) * (ry1 - ry0) * 2 > w * h
-                            || std::env::var_os("DW_FULL_LAYERS").is_some()
-                        {
-                            Some(None) // most of it: a full repaint is as cheap
-                        } else {
-                            Some(Some((rx0, ry0, rx1, ry1)))
-                        }
+                if changed.is_empty() {
+                    None
+                } else {
+                    let boxes = repaint_boxes(changed);
+                    let covered: usize = boxes.iter().map(|b| (b.2 - b.0) * (b.3 - b.1)).sum();
+                    if covered * 2 > w * h || std::env::var_os("DW_FULL_LAYERS").is_some() {
+                        Some(vec![None]) // most of it: a full repaint is as cheap
+                    } else {
+                        Some(boxes.into_iter().map(Some).collect())
                     }
                 }
             }
@@ -726,20 +788,23 @@ pub fn cached_layer_parts(id: u8, key: u64, parts: &[(u64, Rect)], draw: impl Fn
                     })
             })
             .unwrap_or_else(|| render_target(w as u32, h as u32));
-        if let Some(region) = redraw {
-            let mut surface = target.texture.surface.borrow_mut();
-            surface.set_clip(region);
-            if region.is_none() {
-                surface.clear(Color::new(0.0, 0.0, 0.0, 0.0));
-            }
-            drop(surface);
+        if redraw.is_some() {
             layer_camera.render_target = Some(target.clone());
             r.camera = Some(layer_camera);
         }
-        (camera, target, redraw.is_some(), full_key)
+        (camera, target, redraw, full_key)
     });
-    if redraw {
-        draw();
+    if let Some(regions) = &redraw {
+        for &region in regions {
+            {
+                let mut surface = target.texture.surface.borrow_mut();
+                surface.set_clip(region);
+                if region.is_none() {
+                    surface.clear(Color::new(0.0, 0.0, 0.0, 0.0));
+                }
+            }
+            draw();
+        }
         {
             let mut surface = target.texture.surface.borrow_mut();
             surface.set_clip(None);
@@ -1121,5 +1186,25 @@ mod tests {
         input.key(KeyCode::LeftControl, true);
         input.blur();
         assert!(!input.modifier_down());
+    }
+    #[test]
+    fn scattered_changes_repaint_separate_boxes() {
+        // far apart: kept apart
+        let far = repaint_boxes(vec![(0, 0, 10, 10), (100, 100, 110, 110)]);
+        assert_eq!(far.len(), 2);
+        // one inside the other: one box
+        assert_eq!(
+            repaint_boxes(vec![(0, 0, 50, 50), (10, 10, 20, 20)]),
+            vec![(0, 0, 50, 50)]
+        );
+        // never more than the cap, and every input stays covered
+        let many: Vec<PixelBox> = (0..20).map(|i| (i * 40, 0, i * 40 + 10, 10)).collect();
+        let merged = repaint_boxes(many.clone());
+        assert!(merged.len() <= MAX_REPAINT_BOXES);
+        for b in many {
+            assert!(merged
+                .iter()
+                .any(|m| m.0 <= b.0 && m.1 <= b.1 && m.2 >= b.2 && m.3 >= b.3));
+        }
     }
 }

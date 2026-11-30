@@ -81,6 +81,12 @@ impl Rect {
     pub fn contains(self, p: Vec2) -> bool {
         p.x >= self.x && p.x <= self.x + self.w && p.y >= self.y && p.y <= self.y + self.h
     }
+    pub fn overlaps(self, o: Self) -> bool {
+        self.x <= o.x + o.w
+            && o.x <= self.x + self.w
+            && self.y <= o.y + o.h
+            && o.y <= self.y + self.h
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

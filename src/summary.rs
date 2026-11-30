@@ -127,28 +127,35 @@ pub(crate) fn draw_chart(s: &Summary, ui: &Ui, area: Rect, alpha: f32) {
 /// Four numbers in a row of small tiles.
 pub(crate) fn draw_stats(s: &Summary, game: &Game, ui: &Ui, area: Rect, alpha: f32) {
     let who = |p: usize| game.name_of(p).to_uppercase();
-    let tiles: [(String, String); 4] = [
-        (s.rounds().to_string(), "ROUNDS".to_string()),
+    // (value, label, who): the player's name joins the label on one line
+    // when it fits, and otherwise gets a line of its own
+    let tiles: [(String, String, Option<String>); 4] = [
+        (s.rounds().to_string(), "ROUNDS".to_string(), None),
         (
             s.battles.to_string(),
             format!("BATTLES · {} WON", s.captures),
+            None,
         ),
         match s.luckiest {
             Some((p, c)) => (
                 format!("{:.0}%", c * 100.0),
-                format!("LUCKIEST · {}", who(p)),
+                "LUCKIEST".to_string(),
+                Some(who(p)),
             ),
-            None => ("—".to_string(), "LUCKIEST WIN".to_string()),
+            None => ("—".to_string(), "LUCKIEST WIN".to_string(), None),
         },
         match s.biggest {
-            Some((p, d)) => (d.to_string(), format!("BIGGEST TAKE · {}", who(p))),
-            None => ("—".to_string(), "BIGGEST TAKE".to_string()),
+            Some((p, d)) => (d.to_string(), "BIGGEST TAKE".to_string(), Some(who(p))),
+            None => ("—".to_string(), "BIGGEST TAKE".to_string(), None),
         },
     ];
     let gap = 10.0;
     let tw = (area.w - gap * 3.0) / 4.0;
-    for (i, (value, caption)) in tiles.iter().enumerate() {
+    let lane = tw - 16.0;
+    let caption_col = with_alpha(INK(), 0.62 * alpha);
+    for (i, (value, label, name)) in tiles.iter().enumerate() {
         let x = area.x + i as f32 * (tw + gap);
+        let cx = x + tw * 0.5;
         draw_round_frame(
             x,
             area.y,
@@ -159,21 +166,22 @@ pub(crate) fn draw_stats(s: &Summary, game: &Game, ui: &Ui, area: Rect, alpha: f
             Color::new(0.0, 0.0, 0.0, 0.0),
             with_alpha(CARD_EDGE(), alpha),
         );
-        ui.text_centered(
-            value,
-            x + tw * 0.5,
-            area.y + 30.0,
-            20.0,
-            with_alpha(INK(), alpha),
-        );
-        let size = ui.fit_size(caption, 10.0, tw - 12.0);
-        ui.text_centered(
-            caption,
-            x + tw * 0.5,
-            area.y + area.h - 11.0,
-            size,
-            with_alpha(INK(), 0.62 * alpha),
-        );
+        let caption = match name {
+            Some(n) => format!("{label} · {n}"),
+            None => label.clone(),
+        };
+        let bottom = area.y + area.h - 11.0;
+        match name {
+            Some(n) if ui.width(&caption, 10.0) > lane => {
+                ui.text_centered(value, cx, area.y + 26.0, 20.0, with_alpha(INK(), alpha));
+                ui.text_centered_fit(label, cx, bottom - 12.0, 10.0, lane, caption_col);
+                ui.text_centered_fit(n, cx, bottom, 10.0, lane, caption_col);
+            }
+            _ => {
+                ui.text_centered(value, cx, area.y + 30.0, 20.0, with_alpha(INK(), alpha));
+                ui.text_centered_fit(&caption, cx, bottom, 10.0, lane, caption_col);
+            }
+        }
     }
 }
 

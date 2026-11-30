@@ -154,9 +154,21 @@ fn draw_board_live(game: &Game, ui: &Ui, chances: bool) {
 
     let hover = board_hover(game);
 
+    // A partial repaint runs once per changed region: skip what lies wholly
+    // outside it (a hex with its borders, or everything one land paints).
+    let clip = engine::clip_rect();
+    let cell_visible = |i: usize| {
+        let p = cell_pos(i);
+        let pad = HEX + 6.0;
+        clip.is_none_or(|c| c.overlaps(Rect::new(p.x - pad, p.y - pad, 2.0 * pad, 2.0 * pad)))
+    };
+    let land_visible: Vec<bool> = (0..game.terrs.len())
+        .map(|t| clip.is_none_or(|c| c.overlaps(land_region(game, t))))
+        .collect();
+
     // empty water cells become a quiet dot grid, so holes read as sea
     for i in 0..COLS * ROWS {
-        if game.cell_terr[i] < 0 {
+        if game.cell_terr[i] < 0 && cell_visible(i) {
             let p = cell_pos(i);
             // smooth edges: the outer zigzag meets the page. Neighbors
             // overlap by more than the half-pixel edge ramp, so water tiles
@@ -169,7 +181,7 @@ fn draw_board_live(game: &Game, ui: &Ui, chances: bool) {
     // tile fills
     for i in 0..COLS * ROWS {
         let t = game.cell_terr[i];
-        if t < 0 {
+        if t < 0 || !cell_visible(i) {
             continue;
         }
         let col = land_fill(game, t as usize, hover);
@@ -185,7 +197,7 @@ fn draw_board_live(game: &Game, ui: &Ui, chances: bool) {
     for coast_pass in [false, true] {
         for i in 0..COLS * ROWS {
             let t = game.cell_terr[i];
-            if t < 0 {
+            if t < 0 || !cell_visible(i) {
                 continue;
             }
             let (c, r) = (i % COLS, i / COLS);
@@ -228,7 +240,7 @@ fn draw_board_live(game: &Game, ui: &Ui, chances: bool) {
         for t in [b.a, b.d] {
             let col = palette(game.terrs[t].owner).dark;
             for i in 0..COLS * ROWS {
-                if game.cell_terr[i] != t as i32 {
+                if game.cell_terr[i] != t as i32 || !cell_visible(i) {
                     continue;
                 }
                 let pos = cell_pos(i);
@@ -254,7 +266,7 @@ fn draw_board_live(game: &Game, ui: &Ui, chances: bool) {
     let mut order: Vec<usize> = (0..game.terrs.len()).collect();
     order.sort_by(|&a, &b| game.terrs[a].anchor.y.total_cmp(&game.terrs[b].anchor.y));
     for t in order {
-        if !stack_is_moving(game, t) {
+        if land_visible[t] && !stack_is_moving(game, t) {
             draw_stack(&game.terrs[t], TerrFx::default(), 0.0);
         }
     }
@@ -262,13 +274,16 @@ fn draw_board_live(game: &Game, ui: &Ui, chances: bool) {
     // readable dice-count badge at each stack's base; in colorblind mode the
     // badge takes the owner's symbol shape so color is never the only cue
     for (idx, t) in game.terrs.iter().enumerate() {
-        if !stack_is_moving(game, idx) {
+        if land_visible[idx] && !stack_is_moving(game, idx) {
             draw_stack_badge(t, ui);
         }
     }
 
     // subtle win-chance hint on every attack option of the selected land
-    for t in 0..game.terrs.len() {
+    for (t, &visible) in land_visible.iter().enumerate() {
+        if !visible {
+            continue;
+        }
         let Some(c) = chance_hint(game, t, chances) else {
             continue;
         };

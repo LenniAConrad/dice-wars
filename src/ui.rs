@@ -112,13 +112,36 @@ impl Ui {
 
     /// The largest size up to `size` at which `s` fits in `width`; headlines
     /// shrink instead of being cut off.
+    /// Never below a readable minimum, and never above `size` (small
+    /// captions used to grow to the 12 px floor and spill out of their tile).
     pub(crate) fn fit_size(&self, s: &str, size: f32, width: f32) -> f32 {
         let w = self.width(s, size);
         if w <= width {
             size
         } else {
-            (size * width / w).floor().max(12.0)
+            let min = if size > 12.0 {
+                12.0
+            } else {
+                (size * 0.8).max(8.0)
+            };
+            (size * width / w).floor().max(min).min(size)
         }
+    }
+
+    /// Centered text that shrinks to fit `width`, and is shortened with an
+    /// ellipsis if it still does not fit at the smallest readable size.
+    pub(crate) fn text_centered_fit(
+        &self,
+        s: &str,
+        cx: f32,
+        y: f32,
+        size: f32,
+        width: f32,
+        col: Color,
+    ) {
+        let size = self.fit_size(s, size, width);
+        let text = self.fit(&self.font, s, size, width);
+        self.text_centered(&text, cx, y, size, col);
     }
 
     // Fit status copy into its lane without crossing adjacent controls.

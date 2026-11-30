@@ -121,6 +121,10 @@ DW_HEADLESS=1 DW_FORBID_WINDOW=1 XDG_DATA_HOME="$(mktemp -d)" \
   one cached layer made of per-land parts: a capture fade, a lifted stack,
   hover or selection repaints only the affected lands' regions (clipped),
   which `scripts/audit-ui.py` checks is pixel-identical to a full repaint.
+  Changes scattered over the map (reinforcements, a bot's turn) are grouped
+  into at most six boxes, each repainted on its own, and the board skips
+  hexes and lands outside the box being repainted (`engine::clip_rect`).
+  This took the slowest bot-turn frame from about 16 ms to about 9 ms.
 - At 3840×2160 a bot turn averages about 6 ms per frame and the menu about
   7 ms (headless, one thread, before the upload to the display).
 - Triangles rasterize only their covered span per row and copy opaque runs

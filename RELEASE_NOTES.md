@@ -11,6 +11,9 @@ Game summary, continue, map options, stronger bots and internet play.
 - **Keyboard and controllers everywhere**: Tab, arrows and Enter work on every screen, and gamepads work on Linux, Windows and macOS.
 - **Internet play**: `dice-wars-relay` lets friends play without port forwarding; set the relay in the lobby (INTERNET) and on the join screen.
 - **Windows**: the window keeps its picture while you drag or resize it.
+- **Smoother bot turns**: when dice land all over the map, only the lands that changed are redrawn, so the slowest frames take about half as long (16 ms to 9 ms) and big 4K windows no longer drop frames.
+- **Text fits**: the summary's captions (BIGGEST TAKE · BUTTERCUP) shrink to fit their tile, and a long name moves to its own line instead of spilling out.
+- **Smaller and faster build**: the game is optimized as one unit, about 17% smaller and a little faster in menus.
 - **For developers**: a headless simulator (`DW_SIM`) for balance work.
 
 ---

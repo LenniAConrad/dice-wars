@@ -56,6 +56,10 @@ impl Transform {
     pub fn point(self, p: Vec2) -> Vec2 {
         vec2(p.x * self.sx + self.ox, p.y * self.sy + self.oy)
     }
+    /// From pixels back to drawing coordinates.
+    pub fn unpoint(self, p: Vec2) -> Vec2 {
+        vec2((p.x - self.ox) / self.sx, (p.y - self.oy) / self.sy)
+    }
 }
 fn blend(pixel: &mut [u8], color: [u8; 4]) {
     if color[3] == 255 {
@@ -462,6 +466,10 @@ impl Surface {
             ),
             None => (0, 0, self.width, self.height),
         };
+    }
+    /// The clip rectangle, or None when drawing is not limited.
+    pub fn clip(&self) -> Option<(usize, usize, usize, usize)> {
+        self.clipped().then_some(self.clip)
     }
     fn clipped(&self) -> bool {
         self.clip != (0, 0, self.width, self.height)
