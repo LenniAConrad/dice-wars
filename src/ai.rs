@@ -2,7 +2,7 @@
 
 use dicegame::engine::random::gen_range;
 
-use crate::game::{Difficulty, Game, Persona, MAX_DICE, MAX_TEAMS};
+use crate::game::{Difficulty, Game, Persona, MAX_DICE, MAX_PLAYERS, MAX_TEAMS};
 
 // exact probability that `a` dice roll a strictly higher sum than `d` dice
 fn win_chance(a: u32, d: u32) -> f32 {
@@ -72,13 +72,17 @@ impl Game {
         // who is currently winning (for the schemer and the shared instinct):
         // in team mode the threat is the strongest enemy TEAM, so weaker
         // teams naturally gang up on whoever is running away with the game
+        let mut counts = [0usize; MAX_PLAYERS];
+        for t in &self.terrs {
+            counts[t.owner] += 1;
+        }
         let mut leader: Option<usize> = None;
         let mut lead_team: Option<usize> = None;
         let threat;
         if self.teams.on {
             let mut size = [0usize; MAX_TEAMS];
-            for p in 0..self.players {
-                size[self.team_of(p) % MAX_TEAMS] += self.count(p);
+            for (p, &count) in counts.iter().enumerate().take(self.players) {
+                size[self.team_of(p) % MAX_TEAMS] += count;
             }
             let my = self.team_of(cur) % MAX_TEAMS;
             lead_team = (0..MAX_TEAMS)
@@ -89,10 +93,10 @@ impl Game {
                 .unwrap_or(0.0);
         } else {
             leader = (0..self.players)
-                .filter(|&p| p != cur && self.count(p) > 0)
-                .max_by_key(|&p| self.count(p));
+                .filter(|&p| p != cur && counts[p] > 0)
+                .max_by_key(|&p| counts[p]);
             threat = leader
-                .map(|p| self.count(p) as f32 / self.terrs.len() as f32)
+                .map(|p| counts[p] as f32 / self.terrs.len() as f32)
                 .unwrap_or(0.0);
         }
         // is this owner part of the leading side?
@@ -221,122 +225,166 @@ const HARD: HardW = HardW {
     thresh: 0.0,
 };
 
-impl Game {
-    // largest connected group of p's land on a hypothetical board (team
-    // bridging as in largest_region); `main` marks its territories
-    fn region_on(&self, p: usize, owner: &[usize], main: Option<&mut Vec<bool>>) -> u32 {
-        let bridge = self.teams.on && self.teams.bridge;
-        let n = owner.len();
-        let mut comp = vec![usize::MAX; n];
-        let (mut best, mut best_id) = (0u32, usize::MAX);
-        for start in 0..n {
-            if comp[start] != usize::MAX || owner[start] != p {
-                continue;
+// A generated map has at most 72 regions before holes are removed.
+// Represent hypothetical ownership with one bit per land so every outcome
+// can reuse the same adjacency and attack masks without cloning a board.
+struct SearchBoard<'a> {
+    game: &'a Game,
+    adjacent: Vec<u128>,
+    owned: [u128; MAX_PLAYERS],
+    attackers: u128,
+}
+
+// Visit lands in index order: this preserves floating-point summation and
+// the original tie break for equally large regions.
+fn lands(mut bits: u128) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let i = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        Some(i)
+    })
+}
+
+impl<'a> SearchBoard<'a> {
+    fn new(game: &'a Game) -> Self {
+        assert!(game.terrs.len() <= u128::BITS as usize);
+        let mut owned = [0u128; MAX_PLAYERS];
+        let mut attackers = 0;
+        let mut adjacent = Vec::with_capacity(game.terrs.len());
+        for (i, t) in game.terrs.iter().enumerate() {
+            owned[t.owner] |= 1 << i;
+            if t.dice >= 2 && !game.is_ally(game.current, t.owner) {
+                attackers |= 1 << i;
             }
-            let mut size = 0u32;
-            let mut stack = vec![start];
-            comp[start] = start;
-            while let Some(t) = stack.pop() {
-                if owner[t] == p {
-                    size += 1;
+            adjacent.push(t.neighbors.iter().fold(0, |mask, &n| mask | (1 << n)));
+        }
+        Self {
+            game,
+            adjacent,
+            owned,
+            attackers,
+        }
+    }
+
+    fn region(&self, p: usize, own: u128) -> u128 {
+        let mut available = own;
+        if self.game.teams.on && self.game.teams.bridge {
+            for q in 0..self.game.players {
+                if q != p && self.game.same_team(p, q) {
+                    available |= self.owned[q];
                 }
-                for &nb in &self.terrs[t].neighbors {
-                    let o = owner[nb];
-                    if comp[nb] == usize::MAX && (o == p || (bridge && self.same_team(p, o))) {
-                        comp[nb] = start;
-                        stack.push(nb);
-                    }
-                }
-            }
-            if size > best {
-                best = size;
-                best_id = start;
             }
         }
-        if let Some(m) = main {
-            for t in 0..n {
-                m[t] = comp[t] == best_id && owner[t] == p;
+        let mut best = 0u128;
+        while available & own != 0 {
+            let start = (available & own).trailing_zeros();
+            let mut pending = 1u128 << start;
+            let mut component = pending;
+            available &= !pending;
+            while pending != 0 {
+                let t = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let next = self.adjacent[t] & available;
+                available &= !next;
+                pending |= next;
+                component |= next;
+            }
+            let mine = component & own;
+            if mine.count_ones() > best.count_ones() {
+                best = mine;
             }
         }
         best
     }
 
-    // what this board is worth to `me`
-    fn hard_value(&self, me: usize, owner: &[usize], dice: &[u32]) -> f32 {
+    // Only the source and (on a win) target change their dice. The
+    // strongest remaining enemy stack gives the maximum win probability.
+    fn value(&self, own: u128, main: u128, dice: &[u32]) -> f32 {
         let w = &HARD;
-        let mut main = vec![false; owner.len()];
-        let region = self.region_on(me, owner, Some(&mut main));
-        let (mut terr, mut dsum, mut risk) = (0.0f32, 0.0f32, 0.0f32);
-        for t in 0..owner.len() {
-            if owner[t] != me {
-                continue;
+        let enemies = self.attackers & !own;
+        let mut dsum = 0;
+        let mut risk = 0.0;
+        for t in lands(own) {
+            dsum += dice[t];
+            let strongest = lands(self.adjacent[t] & enemies).map(|e| dice[e]).max();
+            if let Some(enemy) = strongest {
+                let worth =
+                    1.0 + if main & (1 << t) != 0 { w.main } else { 0.0 } + 0.1 * dice[t] as f32;
+                risk += win_chance_cached(enemy, dice[t]) * worth;
             }
-            terr += 1.0;
-            dsum += dice[t] as f32;
-            let threat = self.terrs[t]
-                .neighbors
-                .iter()
-                .filter(|&&e| !self.is_ally(me, owner[e]) && dice[e] >= 2)
-                .map(|&e| win_chance_cached(dice[e], dice[t]))
-                .fold(0.0f32, f32::max);
-            let worth = 1.0 + if main[t] { w.main } else { 0.0 } + 0.1 * dice[t] as f32;
-            risk += threat * worth;
         }
-        w.region * region as f32 + w.terr * terr + w.dice * dsum - w.risk * risk
+        w.region * main.count_ones() as f32
+            + w.terr * own.count_ones() as f32
+            + w.dice * dsum as f32
+            - w.risk * risk
     }
+}
 
+impl Game {
     fn hard_attack(&self) -> Option<(usize, usize)> {
         let me = self.current;
         let w = &HARD;
-        let mut owner: Vec<usize> = self.terrs.iter().map(|t| t.owner).collect();
-        let mut dice: Vec<u32> = self.terrs.iter().map(|t| t.dice).collect();
-        // a saturated board must never stall (see best_ai_attack)
-        let stuck = self.reserve[me] >= 8
-            || (0..owner.len()).all(|t| owner[t] != me || dice[t] == MAX_DICE);
-        let mut need = w.thresh;
-        need += match self.personas[me] {
-            Persona::Aggressive => -0.15,
-            Persona::Defensive => 0.15,
-            _ => 0.0,
-        };
-        let now = self.hard_value(me, &owner, &dice);
-        let total = owner.len() as f32;
+        let board = SearchBoard::new(self);
+        let own = board.owned[me];
+        let main = board.region(me, own);
+        let mut dice: Vec<_> = self.terrs.iter().map(|t| t.dice).collect();
+        let stuck = self.reserve[me] >= 8 || lands(own).all(|t| dice[t] == MAX_DICE);
+        let need = w.thresh
+            + match self.personas[me] {
+                Persona::Aggressive => -0.15,
+                Persona::Defensive => 0.15,
+                _ => 0.0,
+            };
+        let now = board.value(own, main, &dice);
+        let total = dice.len() as f32;
+        // A loss depends only on the source. Region changes depend only
+        // on the target, even when several stacks could attack it.
+        let mut original = [None; MAX_PLAYERS];
+        let mut captures = vec![None; dice.len()];
         let mut best: Option<(f32, usize, usize)> = None;
-        for a in 0..owner.len() {
-            if owner[a] != me || dice[a] < 2 {
+        for a in lands(own) {
+            let da = dice[a];
+            if da < 2 {
                 continue;
             }
+            let mut loss = None;
+            dice[a] = 1;
             for &d in &self.terrs[a].neighbors {
-                let def = owner[d];
+                let def = self.terrs[d].owner;
                 if self.is_ally(me, def) {
                     continue;
                 }
-                let p = win_chance_cached(dice[a], dice[d]);
+                let dd = dice[d];
+                let p = win_chance_cached(da, dd);
                 if p < 0.25 {
                     continue;
                 }
-                let (da, dd) = (dice[a], dice[d]);
-                let def_region = self.region_on(def, &owner, None) as f32;
-                // after a win
-                owner[d] = me;
+                let lose = *loss.get_or_insert_with(|| board.value(own, main, &dice));
+                let won = own | (1 << d);
+                let (region, bonus) = *captures[d].get_or_insert_with(|| {
+                    let theirs = board.owned[def];
+                    let before = *original[def]
+                        .get_or_insert_with(|| board.region(def, theirs).count_ones());
+                    let after = board.region(def, theirs & !(1 << d)).count_ones();
+                    let share = theirs.count_ones() as f32 / total;
+                    (
+                        board.region(me, won),
+                        w.enemy * (before - after) as f32 * (0.5 + 2.0 * share),
+                    )
+                });
                 dice[d] = da - 1;
-                dice[a] = 1;
-                let mut win = self.hard_value(me, &owner, &dice);
-                let shrink = def_region - self.region_on(def, &owner, None) as f32;
-                // hurting whoever is ahead matters most
-                let share = self.count(def) as f32 / total;
-                win += w.enemy * shrink * (0.5 + 2.0 * share);
-                // after a loss
-                owner[d] = def;
+                let win = board.value(won, region, &dice) + bonus;
                 dice[d] = dd;
-                let lose = self.hard_value(me, &owner, &dice);
-                dice[a] = da;
                 let gain = p * win + (1.0 - p) * lose - now;
                 let ok = gain > need || (stuck && p >= 0.42);
                 if ok && best.is_none_or(|b| gain > b.0) {
                     best = Some((gain, a, d));
                 }
             }
+            dice[a] = da;
         }
         best.map(|(_, a, d)| (a, d))
     }
@@ -350,6 +398,51 @@ mod tests {
     use crate::theme::apply_local_colors;
 
     use super::*;
+
+    #[test]
+    fn search_regions_match_the_rules_before_and_after_captures() {
+        let _g = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        for cfg in [
+            TeamCfg::default(),
+            crate::testutil::TEAMS_FF,
+            TeamCfg {
+                bridge: true,
+                ..crate::testutil::TEAMS_FF
+            },
+        ] {
+            let mut g = crate::board::gen_map_with(
+                31337,
+                3,
+                1,
+                Difficulty::Hard,
+                cfg,
+                crate::board::MapOpts::from_code("l-c").unwrap(),
+            );
+            assert!(g.terrs.len() > 64);
+            for p in 0..g.players {
+                for i in 0..g.terrs.len() {
+                    let old = g.terrs[i].owner;
+                    if g.is_ally(p, old) {
+                        continue;
+                    }
+                    let b = SearchBoard::new(&g);
+                    let gained = b.region(p, b.owned[p] | (1 << i));
+                    let lost = b.region(old, b.owned[old] & !(1 << i));
+                    g.terrs[i].owner = p;
+                    assert_eq!(gained.count_ones(), g.largest_region(p));
+                    assert_eq!(lost.count_ones(), g.largest_region(old));
+                    g.terrs[i].owner = old;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_breaks_region_ties_in_territory_order() {
+        let g = mk_game(&[1, 1, 0, 1, 1], &[(0, 4), (1, 3)], 2, TeamCfg::default());
+        let board = SearchBoard::new(&g);
+        assert_eq!(board.region(1, board.owned[1]), 0b10001);
+    }
 
     #[test]
     fn saturated_bot_never_stalls() {

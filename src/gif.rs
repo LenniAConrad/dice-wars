@@ -1,7 +1,5 @@
 //! Animated GIF export of replays.
 
-use std::collections::HashMap;
-
 use dicegame::engine::prelude::*;
 
 use crate::net::secure_random;
@@ -36,20 +34,19 @@ pub(crate) fn downsample(img: &Image, f: usize) -> Image {
     }
 }
 
-// map a render-target image to the 216-color web cube
-pub(crate) fn quantize_image(img: &Image) -> Vec<u8> {
-    let iw = img.width as usize;
-    let ih = img.height as usize;
-    let mut out = Vec::with_capacity(iw * ih);
-    for y in 0..ih {
-        for x in 0..iw {
-            let i = (y * iw + x) * 4;
-            let r = img.bytes[i] as usize;
-            let g = img.bytes[i + 1] as usize;
-            let b = img.bytes[i + 2] as usize;
-            out.push(
-                ((r * 5 + 127) / 255 * 36 + (g * 5 + 127) / 255 * 6 + (b * 5 + 127) / 255) as u8,
-            );
+// Average 2x2 samples directly into the GIF palette. Preserve the integer
+// truncation of downsample before rounding each channel to the web cube.
+pub(crate) fn gif_pixels(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+    let stride = width * 4;
+    let mut out = Vec::with_capacity(width / 2 * (height / 2));
+    for pair in rgba.chunks_exact(2 * stride) {
+        let (top, bottom) = pair.split_at(stride);
+        for (a, b) in top.chunks_exact(8).zip(bottom.chunks_exact(8)) {
+            let channel = |i: usize| {
+                let sum = a[i] as u16 + a[i + 4] as u16 + b[i] as u16 + b[i + 4] as u16;
+                ((sum / 4 * 5 + 127) / 255) as u8
+            };
+            out.push(channel(0) * 36 + channel(1) * 6 + channel(2));
         }
     }
     out
@@ -92,14 +89,22 @@ fn gif_lzw(data: &[u8]) -> Vec<u8> {
     };
     let clear: u16 = 256;
     let end: u16 = 257;
-    let mut dict: HashMap<(u16, u8), u16> = HashMap::with_capacity(4096);
+    // Pack the 12-bit prefix, next byte and 12-bit result into one word.
+    // Codes start at 258, leaving zero as the empty slot. At most 3838
+    // entries are live, so linear probing always finds an empty slot.
+    let mut dict = vec![0u32; 8192];
     let mut code_size: u32 = 9;
     let mut next: u16 = 258;
     bw.put(clear, code_size);
     let mut cur = data[0] as u16;
     for &px in &data[1..] {
-        if let Some(&c) = dict.get(&(cur, px)) {
-            cur = c;
+        let key = (u32::from(cur) << 8) | u32::from(px);
+        let mut i = (key.wrapping_mul(0x9E37_79B9) >> 19) as usize;
+        while dict[i] != 0 && dict[i] >> 12 != key {
+            i = (i + 1) & (dict.len() - 1);
+        }
+        if dict[i] != 0 {
+            cur = (dict[i] & 4095) as u16;
         } else {
             bw.put(cur, code_size);
             // the decoder's table lags one entry behind, so the width grows
@@ -109,11 +114,11 @@ fn gif_lzw(data: &[u8]) -> Vec<u8> {
             }
             if next == 4096 {
                 bw.put(clear, code_size);
-                dict.clear();
+                dict.fill(0);
                 next = 258;
                 code_size = 9;
             } else {
-                dict.insert((cur, px), next);
+                dict[i] = (key << 12) | u32::from(next);
                 next += 1;
             }
             cur = px as u16;
@@ -291,6 +296,25 @@ mod tests {
     use crate::net::new_reconnect_token;
 
     use super::*;
+
+    #[test]
+    fn fused_gif_filter_matches_box_filter_then_quantization() {
+        let img = Image {
+            width: 66,
+            height: 34,
+            bytes: (0..66 * 34 * 4).map(|i| (i * 37 + i / 7) as u8).collect(),
+        };
+        let filtered = downsample(&img, 2);
+        let expected: Vec<_> = filtered
+            .bytes
+            .chunks_exact(4)
+            .map(|p| {
+                let q = |v: u8| ((v as u16 * 5 + 127) / 255) as u8;
+                q(p[0]) * 36 + q(p[1]) * 6 + q(p[2])
+            })
+            .collect();
+        assert_eq!(gif_pixels(66, 34, &img.bytes), expected);
+    }
 
     #[test]
     fn gif_writer_streams_frames_and_removes_cancelled_exports() {

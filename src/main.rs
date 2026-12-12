@@ -100,6 +100,7 @@ pub(crate) struct App {
     pub(crate) lan_scan: Option<LanScan>,
     pub(crate) lan_beacon: Option<LanBeacon>,
     pub(crate) previous_screen: Option<Screen>,
+    can_reuse: bool,
     // Screen changes fade in from the surface color instead of cutting hard.
     pub(crate) screen_fade: f32,
 }
@@ -394,6 +395,7 @@ impl App {
             lan_scan,
             lan_beacon,
             previous_screen,
+            can_reuse: false,
             screen_fade,
         }
     }
@@ -449,6 +451,7 @@ impl App {
         let key = (g.seed, g.events.len());
         if self.summary.as_ref().is_none_or(|(k, _)| *k != key) {
             self.summary = Some((key, summary::Summary::of(g)));
+            self.can_reuse = false;
         }
     }
 
@@ -459,14 +462,54 @@ impl App {
         apply_local_colors(self.settings.color);
     }
 
+    // Called before focus::begin_frame so a skipped draw keeps all keyboard
+    // and controller targets registered. Poll input even when reusing pixels.
+    fn reuse_frame(&mut self, dt: f32) -> bool {
+        if !self.can_reuse
+            || !engine::damage_tracking()
+            || self.previous_screen != Some(self.screen)
+            || engine::input_changed()
+            || crate::ui::ui_animating()
+        {
+            return false;
+        }
+        match self.screen {
+            Screen::Menu
+                if !self.menu.editing && self.menu.host_err <= 0.0 && self.menu.hold_t == 0.0 =>
+            {
+                self.menu_time += dt;
+                true
+            }
+            Screen::Replay => self.replay.as_mut().is_some_and(|r| r.idle_tick(dt)),
+            Screen::Play if self.host.is_none() && self.guest.is_none() => {
+                let step = self.play_step(dt);
+                let g = self.game.as_mut().unwrap();
+                if g.humans != 1
+                    || (self.autoend && g.current == 0 && g.battle.is_none() && g.over.is_none())
+                    || !g.can_idle(step)
+                {
+                    return false;
+                }
+                g.update(step);
+                true
+            }
+            _ => false,
+        }
+    }
+
     // One frame; false once the window is closed or the frame limit is hit.
     fn frame(&mut self) -> bool {
         let dt = get_frame_time().min(0.05);
+        if self.reuse_frame(dt) {
+            return engine::next_frame();
+        }
         if self.previous_screen.is_some_and(|p| p != self.screen)
             && !REDUCED_MOTION.load(Ordering::Relaxed)
         {
             self.screen_fade = 1.0;
         }
+        // Draw once after the last veil and once after building a summary.
+        self.can_reuse = self.screen_fade <= 0.0;
         let text_editing = (matches!(self.screen, Screen::Menu) && self.menu.editing)
             || self.lobby_name_edit
             || self.lobby_relay_edit
@@ -500,47 +543,6 @@ impl App {
             engine::consume_key(KeyCode::Escape);
         }
 
-        // Reuse a quiet frame while still polling input at 60 Hz. No redraw or blit is
-        // needed for an unchanged menu or a single-player human waiting to act.
-        let quiet_menu = matches!(self.screen, Screen::Menu)
-            && self.previous_screen == Some(self.screen)
-            && !self.menu.editing
-            && self.menu.host_err <= 0.0
-            && self.menu.hold_t == 0.0;
-        let quiet_play = matches!(self.screen, Screen::Play)
-            && self.previous_screen == Some(self.screen)
-            && self.host.is_none()
-            && self.guest.is_none()
-            && self.confirm.is_none()
-            && !self.autoend
-            && self.game.as_ref().is_some_and(|g| {
-                g.humans == 1
-                    && g.current == g.my_seat
-                    && g.over.is_none()
-                    && g.battle.is_none()
-                    && g.selected.is_none()
-                    && g.floats.is_empty()
-                    && g.banner_t <= 0.0
-                    && g.hint_t <= 0.0
-                    && g.fx
-                        .iter()
-                        .all(|f| f.shake <= 0.0 && f.bounce <= 0.0 && f.flash <= 0.0)
-            });
-        if (quiet_menu || quiet_play)
-            && self.screen_fade <= 0.0
-            && !engine::input_changed()
-            && !crate::ui::ui_animating()
-        {
-            if quiet_menu {
-                self.menu_time += dt;
-            }
-            if quiet_play {
-                if let Some(g) = &mut self.game {
-                    g.update(dt * self.settings.speed);
-                }
-            }
-            return engine::next_frame();
-        }
         if matches!(self.screen, Screen::Menu) && self.previous_screen != Some(Screen::Menu) {
             self.menu.saved = savegame::info();
         }

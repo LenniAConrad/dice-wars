@@ -3,10 +3,12 @@
 use dicegame::engine::prelude::*;
 
 use crate::board::gen_map_local_with;
-use crate::draw_game::{draw_battle_overlay, draw_board, draw_panel_replay};
+use crate::draw_game::{
+    draw_battle_overlay, draw_board, draw_panel_replay, BOARD_LAYER, GIF_LAYER,
+};
 use crate::game::HUMAN;
 use crate::game::{dice_count, split_sum, Battle, Game, RepEvent, MAX_DICE};
-use crate::gif::{downsample, gif_capture_count, quantize_image, GifWriter, GIF_H, GIF_W};
+use crate::gif::{gif_capture_count, gif_pixels, GifWriter, GIF_H, GIF_W};
 use crate::settings::replay_file;
 use crate::sound::Snd;
 use crate::theme::{accent_ink, with_alpha, BG, INK};
@@ -82,6 +84,27 @@ impl Replay {
             paused: false,
             speed: 1,
             start,
+        }
+    }
+
+    // Animations already underway still finish after a pause.
+    pub(crate) fn idle_tick(&mut self, dt: f32) -> bool {
+        if self.saved.is_none() && (self.saving || (!self.paused && !self.finished())) {
+            return false;
+        }
+        let step = self.step_time(dt);
+        if !self.g.can_idle(step) {
+            return false;
+        }
+        self.g.update(step);
+        true
+    }
+
+    fn step_time(&self, dt: f32) -> f32 {
+        if self.saving {
+            dt
+        } else {
+            dt * REPLAY_SPEEDS[self.speed].0
         }
     }
 
@@ -283,18 +306,14 @@ impl App {
         if click && r_exit().contains(m) && (!r.saving || r.saved.is_some()) {
             exit = true;
         }
-        let speed = if r.saving {
-            1.0
-        } else {
-            REPLAY_SPEEDS[r.speed].0
-        };
-        r.g.update(dt * speed);
+        let step = r.step_time(dt);
+        r.g.update(step);
         if r.saving {
             if r.saved.is_none() && r.idx < r.events.len() {
                 r.apply_instant();
             }
         } else if !r.paused {
-            r.step_watch(dt * speed);
+            r.step_watch(step);
         }
         if r.saving && r.saved.is_none() {
             if r.frame_count < gif_capture_count(r.idx, r.events.len()) {
@@ -308,11 +327,10 @@ impl App {
                         render_target: Some(rt.clone()),
                     });
                     clear_background(BG());
-                    draw_board(&r.g, &self.ui, false);
+                    draw_board(&r.g, &self.ui, None, GIF_LAYER);
                     draw_panel_replay(&r.g, &self.ui);
                     set_camera(&view_camera());
-                    let ss = downsample(&rt.texture.get_texture_data(), 2);
-                    let frame = quantize_image(&ss);
+                    let frame = rt.texture.with_pixels(gif_pixels);
                     match r.gif.as_mut().map(|gif| gif.write_frame(&frame)) {
                         Some(Ok(())) => r.frame_count += 1,
                         _ => {
@@ -332,7 +350,10 @@ impl App {
                 self.snd_queue.push(Snd::Reinforce);
             }
         }
-        draw_board(&r.g, &self.ui, false);
+        if (exit || r.saved.is_some()) && r.rt.take().is_some() {
+            dicegame::engine::forget_layer(GIF_LAYER);
+        }
+        draw_board(&r.g, &self.ui, None, BOARD_LAYER);
         draw_panel_replay(&r.g, &self.ui);
         draw_battle_overlay(&r.g, &self.ui);
         draw_replay_hud(r, &self.ui);

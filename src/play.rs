@@ -118,7 +118,11 @@ pub(crate) fn pick_territory(game: &Game, p: Vec2) -> Option<usize> {
         if t < 0 {
             continue;
         }
-        let dist = cell_pos(i).distance(p);
+        let center = cell_pos(i);
+        if (center.x - p.x).abs() >= HEX || (center.y - p.y).abs() >= HEX {
+            continue;
+        }
+        let dist = center.distance(p);
         if dist < HEX && best.is_none_or(|b| dist < b.0) {
             best = Some((dist, t as usize));
         }
@@ -258,9 +262,8 @@ fn handle_input(game: &mut Game, mut net_out: Option<&mut Vec<String>>) {
 }
 
 impl App {
-    // One frame of a match: network traffic, input, drawing.
-    pub(crate) fn run_play(&mut self, dt: f32) {
-        let g = self.game.as_mut().unwrap();
+    pub(crate) fn play_step(&self, dt: f32) -> f32 {
+        let g = self.game.as_ref().unwrap();
         // Fights between bots run faster, and holding SPACE fast-forwards bot
         // turns. Only local games: a host's clock also paces its guests.
         let local = self.host.is_none() && self.guest.is_none();
@@ -278,7 +281,14 @@ impl App {
             .guest
             .as_ref()
             .map_or(self.settings.speed, |gn| gn.speed);
-        g.update(dt * speed * pace);
+        dt * speed * pace
+    }
+
+    // One frame of a match: network traffic, input, drawing.
+    pub(crate) fn run_play(&mut self, dt: f32) {
+        let step = self.play_step(dt);
+        let g = self.game.as_mut().unwrap();
+        g.update(step);
         g.tick_turn_timer(dt);
         if let Some(gn) = self.guest.as_mut() {
             if gn.rec_failed && is_mouse_button_pressed(MouseButton::Left) {

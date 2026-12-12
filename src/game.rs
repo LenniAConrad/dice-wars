@@ -540,18 +540,22 @@ impl Game {
         let p = self.current;
         // stored dice from earlier turns join this turn's reinforcements
         let n = self.reinforcements(p);
-        let mut reinforced: Vec<usize> = Vec::new();
+        let mut reinforced = Vec::with_capacity(n as usize);
+        // Keep candidates in territory order. Removing a full stack in
+        // place preserves the index chosen by every seeded random draw.
+        let mut candidates: Vec<usize> = (0..self.terrs.len())
+            .filter(|&t| self.terrs[t].owner == p && self.terrs[t].dice < MAX_DICE)
+            .collect();
         for _ in 0..n {
-            // Every seat uses the same random placement rule, including Hard
-            // bots: strategy never grants control over reinforcement locations.
-            let cand: Vec<usize> = (0..self.terrs.len())
-                .filter(|&t| self.terrs[t].owner == p && self.terrs[t].dice < MAX_DICE)
-                .collect();
-            if cand.is_empty() {
+            if candidates.is_empty() {
                 break;
             }
-            let t = cand[gen_range(0, cand.len())];
+            let i = gen_range(0, candidates.len());
+            let t = candidates[i];
             self.terrs[t].dice += 1;
+            if self.terrs[t].dice == MAX_DICE {
+                candidates.remove(i);
+            }
             self.fx[t].bounce = 1.0;
             reinforced.push(t);
         }
@@ -581,14 +585,14 @@ impl Game {
                 dice_count(reinforced.len() as u32)
             ));
         }
+        if p < self.humans && !reinforced.is_empty() {
+            self.snd.push(Snd::Reinforce);
+        }
         if self.recording {
             self.events.push(RepEvent::Reinforce {
                 player: p,
-                lands: reinforced.clone(),
+                lands: reinforced,
             });
-        }
-        if p < self.humans && !reinforced.is_empty() {
-            self.snd.push(Snd::Reinforce);
         }
 
         self.advance_turn();
@@ -792,6 +796,29 @@ impl Game {
             })
     }
 
+    /// No visual change, sound cue or move on the upcoming solo tick.
+    /// Use the same scaled time step and boundary tests as update.
+    pub(crate) fn can_idle(&self, dt: f32) -> bool {
+        if self.selected.is_some()
+            || !self.floats.is_empty()
+            || self.banner_t > 0.0
+            || self.hint_t > 0.0
+            || self
+                .fx
+                .iter()
+                .any(|f| f.shake > 0.0 || f.bounce > 0.0 || f.flash > 0.0)
+        {
+            return false;
+        }
+        if let Some(b) = &self.battle {
+            return b.t >= battle_settle_time(b) && b.t + dt < T_BATTLE;
+        }
+        if self.over.is_some() {
+            return self.over_t >= 1.0;
+        }
+        self.is_human(self.current) || self.ai_timer + dt < AI_STEP
+    }
+
     pub(crate) fn update(&mut self, dt: f32) {
         self.time += dt;
         for fx in &mut self.fx {
@@ -811,29 +838,22 @@ impl Game {
 
         // battle animation; sounds follow the picture: the dice land when the
         // rolls appear, and the result plays as soon as the totals settle
-        let mut cues = Vec::new();
         if let Some(b) = &mut self.battle {
             let before = b.t;
             b.t += dt;
             let land = T_SHAKE * 0.6;
             let settle = battle_settle_time(b);
-            if before < land && b.t >= land {
-                cues.push(0);
+            let landed = before < land && b.t >= land;
+            let settled = before < settle && b.t >= settle;
+            let (a, d) = (b.a, b.d);
+            if landed {
+                self.snd.push(Snd::Land {
+                    quiet: !self.involves_me(a, d),
+                });
             }
-            if before < settle && b.t >= settle {
-                cues.push(1);
-            }
-        }
-        if let Some(b) = self.battle.clone() {
-            for cue in cues {
-                let s = if cue == 0 {
-                    Snd::Land {
-                        quiet: !self.involves_me(b.a, b.d),
-                    }
-                } else {
-                    self.result_sound(&b)
-                };
-                self.snd.push(s);
+            if settled {
+                self.snd
+                    .push(self.result_sound(self.battle.as_ref().unwrap()));
             }
         }
         if self.battle.as_ref().is_some_and(|b| b.t >= T_BATTLE) {
@@ -906,6 +926,27 @@ mod tests {
     use crate::testutil::{mk_game, GLOBALS, TEAMS_FF};
 
     use super::*;
+
+    #[test]
+    fn idle_ticks_stop_before_actions_and_animation_boundaries() {
+        let _guard = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = mk_game(&[1, 0], &[(0, 1)], 2, TeamCfg::default());
+        g.current = 1;
+        assert!(g.can_idle(0.01));
+        assert!(!g.can_idle(AI_STEP));
+        g.begin_attack(0, 1);
+        assert!(!g.can_idle(0.01));
+        g.update(1.2);
+        assert!(g.can_idle(0.01));
+        assert!(!g.can_idle(0.5));
+        g.over = Some(String::new());
+        g.battle = None;
+        assert!(!g.can_idle(0.01));
+        g.update(0.5);
+        assert!(g.can_idle(0.01));
+        g.fx[0].flash = 0.01;
+        assert!(!g.can_idle(0.01));
+    }
 
     #[test]
     fn teams_assign_choice_and_fill() {

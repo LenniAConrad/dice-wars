@@ -49,12 +49,38 @@ fn board_hover(game: &Game) -> Option<usize> {
     }
 }
 
-pub(crate) fn draw_board(game: &Game, ui: &Ui, chances: bool) {
+// Even a moving stack on the last row can overlap the top edge of the
+// status panel. Cache the rest with the board and composite that edge last.
+const PANEL_SPLIT: f32 = 646.0;
+
+// Export alternates between two resolutions every frame. Keep independent
+// layers so the live preview doesn't evict the high-resolution map.
+pub(crate) const GIF_LAYER: u8 = 4;
+pub(crate) const BOARD_LAYER: u8 = 0;
+
+pub(crate) fn draw_board(game: &Game, ui: &Ui, settings: Option<&Settings>, layer: u8) {
+    let chances = settings.is_some_and(|s| s.chances);
+    // The full comparison path draws the entire overlay after the effects.
+    let split = if engine::damage_tracking() {
+        PANEL_SPLIT
+    } else {
+        WIN_H + 1.0
+    };
+    let panel = settings.map(|s| {
+        let key = panel_key(game, s);
+        (
+            key,
+            engine::cached_overlay(2, key, || draw_panel_live(game, ui, s)),
+        )
+    });
     use std::hash::{Hash, Hasher};
     // What changes the whole picture...
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     (
         game.seed,
+        game.map.code(),
+        game.players,
+        settings.is_some(),
         theme_index(),
         colorblind_mode(),
         REDUCED_MOTION.load(Ordering::Relaxed),
@@ -66,26 +92,44 @@ pub(crate) fn draw_board(game: &Game, ui: &Ui, chances: bool) {
     // ...and what changes one land: only its region is repainted, so
     // captures, fades, hover and selection stay cheap at any window size.
     let hover = board_hover(game);
-    let parts: Vec<(u64, Rect)> = (0..game.terrs.len())
-        .map(|t| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            let terr = &game.terrs[t];
-            (terr.owner, terr.dice).hash(&mut h);
-            land_fill(game, t, hover).bytes().hash(&mut h);
-            stack_is_moving(game, t).hash(&mut h);
-            (game.keyboard_hover == Some(t)).hash(&mut h);
-            game.battle
-                .as_ref()
-                .is_some_and(|b| b.a == t || b.d == t)
-                .hash(&mut h);
-            chance_hint(game, t, chances).map(f32::to_bits).hash(&mut h);
-            (h.finish(), land_region(game, t))
-        })
-        .collect();
-    engine::cached_layer_parts(0, hash.finish(), &parts, || {
-        draw_board_live(game, ui, chances)
+    // Keep stacks separate: a reinforcement or shake only needs to
+    // restore the stack footprint, even on a very large territory.
+    let n = game.terrs.len();
+    let mut parts = Vec::with_capacity(n * 2 + 1);
+    for (t, terr) in game.terrs.iter().enumerate() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (terr.owner, terr.dice, stack_is_moving(game, t)).hash(&mut h);
+        chance_hint(game, t, chances).map(f32::to_bits).hash(&mut h);
+        let a = terr.anchor;
+        // Shadow, eight dice, owner badge and the optional odds label.
+        parts.push((h.finish(), Rect::new(a.x - 36.0, a.y - 78.0, 72.0, 128.0)));
+    }
+    let regions = land_regions(game);
+    for (t, rect) in regions.into_iter().enumerate() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        land_fill(game, t, hover).bytes().hash(&mut h);
+        (game.keyboard_hover == Some(t)).hash(&mut h);
+        if game.battle.as_ref().is_some_and(|b| b.a == t || b.d == t) {
+            game.terrs[t].owner.hash(&mut h);
+        }
+        parts.push((h.finish(), rect));
+    }
+    if let Some((key, _)) = &panel {
+        parts.push((
+            *key,
+            Rect::new(0.0, PANEL_SPLIT, WIN_W, WIN_H - PANEL_SPLIT),
+        ));
+    }
+    engine::cached_layer_parts(layer, hash.finish(), &parts, || {
+        draw_board_live(game, ui, chances, &parts[..n]);
+        if let Some((_, overlay)) = &panel {
+            overlay.draw_band(split, f32::INFINITY);
+        }
     });
     draw_board_effects(game, ui);
+    if let Some((_, overlay)) = &panel {
+        overlay.draw_band(f32::NEG_INFINITY, split);
+    }
 }
 
 // A land's fill: owner color (cross-fading after a capture), lifted when
@@ -126,29 +170,35 @@ fn chance_hint(game: &Game, t: usize, chances: bool) -> Option<f32> {
     .then(|| win_chance_cached(game.terrs[sel].dice, game.terrs[t].dice))
 }
 
-// Everything one land can paint on the board layer: its hexes and borders,
-// its dice stack (up to eight dice and a bounce) and its count badge.
-fn land_region(game: &Game, t: usize) -> Rect {
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for i in 0..COLS * ROWS {
-        if game.cell_terr[i] == t as i32 {
-            let p = cell_pos(i);
-            x0 = x0.min(p.x);
-            y0 = y0.min(p.y);
-            x1 = x1.max(p.x);
-            y1 = y1.max(p.y);
+// Accumulate all hex and border bounds in a single grid pass.
+fn land_regions(game: &Game) -> Vec<Rect> {
+    let mut bounds: Vec<_> = game.terrs.iter().map(|t| (t.anchor, t.anchor)).collect();
+    for (i, &t) in game.cell_terr.iter().enumerate() {
+        if t < 0 {
+            continue;
         }
+        let p = cell_pos(i);
+        let (lo, hi) = &mut bounds[t as usize];
+        lo.x = lo.x.min(p.x);
+        lo.y = lo.y.min(p.y);
+        hi.x = hi.x.max(p.x);
+        hi.y = hi.y.max(p.y);
     }
-    let a = game.terrs[t].anchor;
     let pad = HEX + 4.0;
-    x0 = (x0 - pad).min(a.x - 34.0);
-    x1 = (x1 + pad).max(a.x + 34.0);
-    y0 = (y0 - pad).min(a.y - 100.0);
-    y1 = (y1 + pad).max(a.y + 50.0); // badge and win-chance hint
-    Rect::new(x0, y0, x1 - x0, y1 - y0)
+    bounds
+        .into_iter()
+        .map(|(lo, hi)| {
+            Rect::new(
+                lo.x - pad,
+                lo.y - pad,
+                hi.x - lo.x + 2.0 * pad,
+                hi.y - lo.y + 2.0 * pad,
+            )
+        })
+        .collect()
 }
 
-fn draw_board_live(game: &Game, ui: &Ui, chances: bool) {
+fn draw_board_live(game: &Game, ui: &Ui, chances: bool, parts: &[(u64, Rect)]) {
     // The whole window is the play surface, so letterbox bars never show a seam.
     clear_background(SRF());
 
@@ -162,8 +212,9 @@ fn draw_board_live(game: &Game, ui: &Ui, chances: bool) {
         let pad = HEX + 6.0;
         clip.is_none_or(|c| c.overlaps(Rect::new(p.x - pad, p.y - pad, 2.0 * pad, 2.0 * pad)))
     };
-    let land_visible: Vec<bool> = (0..game.terrs.len())
-        .map(|t| clip.is_none_or(|c| c.overlaps(land_region(game, t))))
+    let stack_visible: Vec<bool> = parts
+        .iter()
+        .map(|&(_, rect)| clip.is_none_or(|c| c.overlaps(rect)))
         .collect();
 
     // empty water cells become a quiet dot grid, so holes read as sea
@@ -266,7 +317,7 @@ fn draw_board_live(game: &Game, ui: &Ui, chances: bool) {
     let mut order: Vec<usize> = (0..game.terrs.len()).collect();
     order.sort_by(|&a, &b| game.terrs[a].anchor.y.total_cmp(&game.terrs[b].anchor.y));
     for t in order {
-        if land_visible[t] && !stack_is_moving(game, t) {
+        if stack_visible[t] && !stack_is_moving(game, t) {
             draw_stack(&game.terrs[t], TerrFx::default(), 0.0);
         }
     }
@@ -274,13 +325,13 @@ fn draw_board_live(game: &Game, ui: &Ui, chances: bool) {
     // readable dice-count badge at each stack's base; in colorblind mode the
     // badge takes the owner's symbol shape so color is never the only cue
     for (idx, t) in game.terrs.iter().enumerate() {
-        if land_visible[idx] && !stack_is_moving(game, idx) {
+        if stack_visible[idx] && !stack_is_moving(game, idx) {
             draw_stack_badge(t, ui);
         }
     }
 
     // subtle win-chance hint on every attack option of the selected land
-    for (t, &visible) in land_visible.iter().enumerate() {
+    for (t, &visible) in stack_visible.iter().enumerate() {
         if !visible {
             continue;
         }
@@ -443,7 +494,7 @@ fn draw_board_effects(game: &Game, ui: &Ui) {
     }
 }
 
-fn draw_panel(game: &Game, ui: &Ui, settings: &Settings) {
+fn panel_key(game: &Game, settings: &Settings) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     (
@@ -482,7 +533,7 @@ fn draw_panel(game: &Game, ui: &Ui, settings: &Settings) {
     for p in 0..MAX_PLAYERS {
         color_map(p).hash(&mut hash);
     }
-    engine::cached_layer(2, hash.finish(), || draw_panel_live(game, ui, settings));
+    hash.finish()
 }
 
 fn draw_panel_live(game: &Game, ui: &Ui, settings: &Settings) {
@@ -1052,12 +1103,11 @@ pub(crate) fn draw_confirm(kind: Confirm, ui: &Ui, can_new: bool, resumable: boo
 }
 
 pub(crate) fn draw_game(game: &Game, ui: &Ui, settings: &Settings, summary: Option<&Summary>) {
-    draw_board(game, ui, settings.chances);
+    draw_board(game, ui, Some(settings), BOARD_LAYER);
     draw_icon_bar(settings, ui, mouse_virtual());
     if game.over.is_none() {
         draw_game_menu_button(ui, mouse_virtual());
     }
-    draw_panel(game, ui, settings);
     // Rolls share the status lane; controls and player cards stay visible.
     draw_battle_overlay(game, ui);
     draw_banner(game, ui);

@@ -22,6 +22,7 @@ compile_error!("Dice Wars currently supports Linux, macOS and Windows.");
 pub use font::*;
 pub use image::*;
 pub use math::*;
+pub use raster::damage_tracking;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
@@ -131,16 +132,18 @@ pub struct Texture {
     surface: Rc<RefCell<raster::Surface>>,
 }
 impl Texture {
-    pub fn get_texture_data(&self) -> Image {
+    /// Borrow the top-down RGBA buffer for a readback without cloning it.
+    pub fn with_pixels<T>(&self, read: impl FnOnce(usize, usize, &[u8]) -> T) -> T {
         let mut s = self.surface.borrow_mut();
         s.settle();
-        // Images use top-down rows on both native platforms and offscreen targets.
-        let bytes = s.pixels.clone();
-        Image {
-            width: s.width as u16,
-            height: s.height as u16,
-            bytes,
-        }
+        read(s.width, s.height, &s.pixels)
+    }
+    pub fn get_texture_data(&self) -> Image {
+        self.with_pixels(|width, height, bytes| Image {
+            width: width as u16,
+            height: height as u16,
+            bytes: bytes.to_vec(),
+        })
     }
 }
 #[derive(Clone)]
@@ -662,6 +665,16 @@ pub fn draw_text_ex(text: &str, x: f32, y: f32, params: TextParams<'_>) {
     });
 }
 
+/// Release an offscreen cache once its render target is no longer needed.
+pub fn forget_layer(id: u8) {
+    RUNTIME.with(|r| {
+        if let Some(r) = r.borrow_mut().as_mut() {
+            r.layers.remove(&id);
+            r.layer_parts.remove(&id);
+        }
+    });
+}
+
 /// Cache a static layer at the current render resolution. Animation callers change the key.
 pub fn cached_layer(id: u8, key: u64, draw: impl FnOnce()) {
     // Without parts a layer is only ever repainted whole, in one call.
@@ -711,7 +724,25 @@ fn repaint_boxes(mut boxes: Vec<PixelBox>) -> Vec<PixelBox> {
 /// affects the whole picture; each part has its own key and the region it
 /// can touch (in drawing coordinates). When only some part keys change, just
 /// their regions (old and new) are repainted: `draw` runs clipped to them.
-pub fn cached_layer_parts(id: u8, key: u64, parts: &[(u64, Rect)], mut draw: impl FnMut()) {
+pub fn cached_layer_parts(id: u8, key: u64, parts: &[(u64, Rect)], draw: impl FnMut()) {
+    prepare_layer(id, key, parts, draw).blit(None);
+}
+
+/// A transparent overlay can be composited in bands, e.g. a static lower
+/// area under animation and an overlapping upper edge above it.
+pub struct Overlay(RenderTarget);
+
+impl Overlay {
+    pub fn draw_band(&self, y0: f32, y1: f32) {
+        self.blit(Some((y0, y1)));
+    }
+}
+
+pub fn cached_overlay(id: u8, key: u64, draw: impl FnMut()) -> Overlay {
+    prepare_layer(id, key, &[], draw)
+}
+
+fn prepare_layer(id: u8, key: u64, parts: &[(u64, Rect)], mut draw: impl FnMut()) -> Overlay {
     use std::hash::{Hash, Hasher};
     let (camera, target, redraw, full_key) = RUNTIME.with(|r| {
         let mut guard = r.borrow_mut();
@@ -770,7 +801,9 @@ pub fn cached_layer_parts(id: u8, key: u64, parts: &[(u64, Rect)], mut draw: imp
                     match old.and_then(|o| o.get(i)) {
                         Some(&(ok, _)) if ok == k => {}
                         Some(&(_, orect)) => {
-                            grow(orect);
+                            if orect != rect {
+                                grow(orect);
+                            }
                             grow(rect);
                         }
                         None => grow(rect),
@@ -831,17 +864,30 @@ pub fn cached_layer_parts(id: u8, key: u64, parts: &[(u64, Rect)], mut draw: imp
             r.layer_parts.insert(id, parts.to_vec());
         });
     }
-    let profiling = RUNTIME.with(|r| r.borrow().as_ref().unwrap().profile.is_some());
-    let started = profiling.then(Instant::now);
-    paint(|surface, _| surface.blit(&target.texture.surface.borrow()));
-    if let Some(started) = started {
-        RUNTIME.with(|r| {
-            r.borrow_mut().as_mut().unwrap().layer_blit_ms +=
-                started.elapsed().as_secs_f64() * 1000.0
-        });
-    }
+    Overlay(target)
 }
 
+impl Overlay {
+    fn blit(&self, band: Option<(f32, f32)>) {
+        let profiling = RUNTIME.with(|r| r.borrow().as_ref().unwrap().profile.is_some());
+        let started = profiling.then(Instant::now);
+        paint(|surface, t| {
+            let source = self.0.texture.surface.borrow();
+            if let Some((y0, y1)) = band {
+                let row = |y| t.point(vec2(0.0, y)).y.round() as usize;
+                surface.blit_band(&source, row(y0), row(y1));
+            } else {
+                surface.blit(&source);
+            }
+        });
+        if let Some(started) = started {
+            RUNTIME.with(|r| {
+                r.borrow_mut().as_mut().unwrap().layer_blit_ms +=
+                    started.elapsed().as_secs_f64() * 1000.0
+            });
+        }
+    }
+}
 /// Cache a small repeated illustration at the current raster scale. Movement
 /// changes its destination, not its geometry. The cache has a 64 MiB ceiling.
 pub fn cached_sprite(key: u64, bounds: Rect, draw: impl FnOnce()) {

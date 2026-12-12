@@ -89,6 +89,20 @@ with tempfile.TemporaryDirectory(prefix="dice-wars-audit-") as data:
                 with Image.open(out / f"damage-{case}-{size}-tracked-{frame}.png") as a, \
                         Image.open(out / f"damage-{case}-{size}-full-{frame}.png") as b:
                     assert a.tobytes() == b.tobytes(), f"damage tracking differs: {case} {size} frame {frame}"
+    # Fractional scaling, the ninth player's star badge, and an edge
+    # crossing a narrow stack repaint. Even one coverage step must agree.
+    for mode in ("tracked", "full"):
+        extra = {"DW_FULL_LAYERS": "1", "DW_FULL_COMPARE": "1"} if mode == "full" else {}
+        render(f"teams-{mode}", DW_AUTOSTART="1", DW_TEST_AUTOEND="1", DW_DICE_SEED="7",
+               DW_PLAYERS="9", DW_TEAMS="1", DW_ACCESSIBLE="1", DW_THEME="dark",
+               DW_SIZE="1365x949", DW_FRAME_LIMIT="380", **extra)
+    with Image.open(out / "teams-tracked.png") as tracked, Image.open(out / "teams-full.png") as full:
+        assert tracked.tobytes() == full.tobytes(), "clipped repaint differs on the team board"
+    # Keyboard targets must survive a long pause with no new drawing.
+    render("idle-nav", DW_FRAME_LIMIT="35", DW_INPUT="35:key:Down")
+    render("immediate-nav", DW_FRAME_LIMIT="2", DW_INPUT="2:key:Down")
+    with Image.open(out / "idle-nav.png") as idle, Image.open(out / "immediate-nav.png") as immediate:
+        assert idle.tobytes() == immediate.tobytes(), "keyboard targets lost on idle frames"
     # MAP: LARGE plus ISLANDS regenerate the preview.
     render("map-options", DW_FRAME_LIMIT="6", DW_CAPTURE_FRAMES="1", DW_INPUT="2:click:370:576;3:click:460:576")
     with Image.open(out / "map-options-1.png") as before, Image.open(out / "map-options.png") as after:
@@ -227,4 +241,4 @@ with tempfile.TemporaryDirectory(prefix="dice-wars-audit-") as data:
                                                 before.getpixel((499, 143)))) <= 2, "uneven star fill"
         with Image.open(out / f"{scene}-3.png") as saved, Image.open(out / f"{scene}-4.png") as hovered:
             assert saved.getpixel((842, 170)) != hovered.getpixel((842, 170)), "delete hover invisible"
-    print(f"Verified 60 scenes, map options, keyboard navigation, first-game tips, saving and continuing, partial board repaints, damage tracking frame by frame, the host lobby, the record card, replay battle layout, menu cache refresh, white non-target territories and hover feedback in both themes, bookmark states, native output resolution, immediate theme switching, and GIF orientation. Screenshots: {out}")
+    print(f"Verified UI scenes, map options, keyboard navigation, first-game tips, saving and continuing, partial board repaints, damage tracking frame by frame, the host lobby, the record card, replay battle layout, menu cache refresh, white non-target territories and hover feedback in both themes, bookmark states, native output resolution, immediate theme switching, and GIF orientation. Screenshots: {out}")

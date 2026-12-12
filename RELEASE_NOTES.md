@@ -1,3 +1,12 @@
+# Dice Wars v1.8.2
+
+- **Lighter bot turns and battles.** In headless Linux tests, average frame time dropped from 1.58 to 0.58 ms during bot turns at the default size and from 3.25 to 1.01 ms in a 4K battle.
+- **Faster Hard bots.** A batch of 600 simulated games ran about three times as fast. The game rules and seeded results stayed the same.
+- **Quicker GIF exports.** A 384-frame replay took 19 seconds to export, down from 39 seconds on the same machine, and used less memory.
+- **Keyboard controls after a pause.** The game responds to the first keypress after sitting idle.
+
+---
+
 # Dice Wars v1.8.1
 
 Lighter on your computer, and a frame-rate setting.

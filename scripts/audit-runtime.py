@@ -23,6 +23,7 @@ with tempfile.TemporaryDirectory(prefix="dice-wars-runtime-") as data:
     base.update(XDG_DATA_HOME=data, APPDATA=data, DW_SEED="31337", DW_PROFILE="1")
     if not args.native:
         base["DW_FORBID_WINDOW"] = "1"
+        base["DW_DICE_SEED"] = "7"  # identical turns and animations across builds
     hover = {"DW_INPUT": ";".join(f"{i}:move:{440 if i % 2 else 390}:{560 if i % 2 else 708}" for i in range(1, 121))}
     cases = [("idle", None, {}), ("menu-hover", None, hover), ("battle", None, {"DW_AUTOSTART": "1", "DW_BATTLE": "1"})] if args.native else [
         ("idle", "930x820", {}),

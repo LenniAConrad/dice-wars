@@ -62,7 +62,7 @@ Start the game by hand only with `DW_HEADLESS=1 DW_FORBID_WINDOW=1`, a
 
 | Script | What it verifies |
 | --- | --- |
-| `scripts/audit-ui.py` | 43 headless screenshot scenes across themes: layout, hover feedback, theme switching, cache refresh, GIF orientation (needs Pillow). |
+| `scripts/audit-ui.py` | Headless screenshot comparisons across themes: layout, hover feedback, theme switching, cache refresh, GIF orientation (needs Pillow). |
 | `scripts/audit-runtime.py` | Frame work per scene, including bots playing a whole turn cycle; reports mean, p95, max and frames over 16.7 ms. |
 | `scripts/audit-audio.py` | Two effects separated by silence reach the audio device, routed to a temporary sink (Linux, `pactl`/`parec`). |
 | `scripts/readme-art.sh` | Regenerates `assets/logo.svg` and `assets/board.svg`. |
@@ -93,7 +93,7 @@ All hooks are environment variables read at startup.
 | `DW_PORT=n` | game port (LAN discovery uses n + 1) |
 | `DW_DICE_SEED=n` | pin the dice and bot choices (headless runs only) |
 | `DW_FULL_LAYERS=1` | repaint cached layers in full instead of by region |
-| `DW_FULL_COMPARE=1` | turn off damage tracking: copy whole layers and compare whole frames |
+| `DW_FULL_COMPARE=1` | redraw idle frames, composite the entire panel, copy whole layers and compare whole frames |
 | `DW_SIM=n` | play n bot-only games without rendering and print win rates by seat and difficulty (`DW_SIM_PLAYERS=2,4,8`, `DW_SIM_DIFF=hard,normal`, `DW_SIM_SEED`, `DW_SIM_MAP=l-i`) |
 | `DW_TEST_HOST`, `DW_TEST_JOIN="addr code"` | open a host lobby or join one at startup (network tests); `addr` may be `relay://host:port` |
 
@@ -106,40 +106,43 @@ DW_HEADLESS=1 DW_FORBID_WINDOW=1 XDG_DATA_HOME="$(mktemp -d)" \
 
 ## Performance
 
-- Input is polled and animated frames are drawn at the FRAME RATE setting
-  (30, 60 or 120 per second; 60 by default), and unfocused windows drop to
-  15 Hz. Headless runs ignore it (unpaced, fixed 1/60 s steps). Quiet menus and idle turns reuse the last
-  frame.
-- The raster is never below the window's resolution. Edges are anti-aliased
-  analytically: triangles get per-edge coverage (shapes built from several
-  triangles keep their inner edges hard, so they tile without seams), and
-  circles, rounded rectangles and glyphs use coverage masks. Windows up to
-  about a megapixel additionally render at 2× per axis and are averaged down.
-- Only changed 64×32 tiles are copied to the presented frame; on Linux only
-  those tiles are uploaded to the X server, and the server round trip
-  overlaps the next frame's rendering. Windows and macOS present the whole
-  frame.
-- Damage tracking: every surface stamps the 64×32 tiles it writes with a
-  shared clock. Copying the same opaque layer as last frame restores only
-  the tiles either side wrote since (what was drawn over it, and what changed
-  in it), and the resolve compares only tiles written since the last
-  resolve. This roughly halves the work per animated frame (a bot turn at
-  930×820: about 2.7 ms to 1.45 ms; a 4K battle: about 5.8 ms to 3.1 ms).
-  `scripts/audit-ui.py` checks frame by frame that the picture is identical
-  with `DW_FULL_COMPARE=1`.
-- The map, status panel, menu art, dice and shadows are cached. The map is
-  one cached layer made of per-land parts: a capture fade, a lifted stack,
-  hover or selection repaints only the affected lands' regions (clipped),
-  which `scripts/audit-ui.py` checks is pixel-identical to a full repaint.
-  Changes scattered over the map (reinforcements, a bot's turn) are grouped
-  into at most six boxes, each repainted on its own, and the board skips
-  hexes and lands outside the box being repainted (`engine::clip_rect`).
-  This took the slowest bot-turn frame from about 16 ms to about 9 ms.
-- At 3840×2160 a battle averages about 3 ms per frame (headless, one
-  thread, before the upload to the display).
-- Triangles rasterize only their covered span per row and copy opaque runs
-  directly. This cut a full board redraw from about 17 ms to about 6 ms and
-  removed most frames over 16.7 ms while bots play.
+Run `python3 scripts/audit-runtime.py` after a release build. The headless
+audit uses map 31337, dice seed 7 and fixed 1/60 s steps. To compare an older
+build, pass `--binary /path/to/old/dicegame` to the same script. These local
+Linux results are medians of five runs per build. They measure CPU-side frame
+work after the first five frames and exclude display upload and pacing.
+
+| Scene | v1.8.1 mean | v1.8.2 mean | v1.8.1 p95 | v1.8.2 p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Bot turns, 930×820, 600 frames | 1.58 ms | 0.58 ms | 3.46 ms | 2.27 ms |
+| Battle, 3840×2160, 120 frames | 3.25 ms | 1.01 ms | 5.00 ms | 2.14 ms |
+
+- The frame rate setting controls input polling and animation at 30, 60 or
+  120 Hz, with 60 Hz as the default. Unfocused windows run at 15 Hz. Quiet
+  menus, idle turns, settled dice, results and paused or completed replays
+  reuse the last frame. Solo timers keep advancing, and the next action,
+  sound cue or input triggers a redraw. Network games keep processing traffic.
+- The software rasterizer uses analytic edge coverage for triangles,
+  circles, rounded rectangles and glyphs. Windows up to about a megapixel
+  also render at 2× per axis and average down in aligned 2×2 blocks.
+- Each surface timestamps writes to 64×32 tiles. Restoring an opaque layer
+  and comparing it with the last frame only visits runs of touched tiles.
+  Linux uploads changed regions and overlaps the X server round trip with
+  rendering. Windows and macOS present the whole frame.
+- The board caches territory art, dice stacks and the lower status panel as
+  separate parts. The panel's upper edge is drawn after the moving stacks
+  so it still overlaps the bottom row correctly. Scattered changes are
+  grouped into at most six clipped repaints. Clipping preserves the original
+  triangle edge calculations. The UI audit compares against full repaints
+  at both native and supersampled sizes, including fractional scaling.
+- Hard bots use one bit per land for region searches. Within a decision,
+  losses are evaluated once per source and region changes once per target.
+  Territory order breaks ties. The largest map starts with 72 regions,
+  within the 128-bit mask.
+- GIF export keeps independent caches for the preview and the export target.
+  It reads the high-resolution buffer directly and averages each 2×2 block
+  into the GIF palette, preserving integer rounding. The LZW dictionary
+  uses 8,192 fixed slots. The export cache is released on completion or exit.
 - Audio runs on one worker with at most 16 voices, a soft limiter and a
   bounded queue.
 

@@ -19,7 +19,7 @@ fn mark() -> u64 {
 /// `DW_FULL_COMPARE=1` turns off damage tracking: every opaque blit copies
 /// the whole layer and every resolve compares the whole frame. The
 /// screenshot audit checks both ways give identical pictures.
-fn damage_tracking() -> bool {
+pub fn damage_tracking() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DW_FULL_COMPARE").is_none())
 }
@@ -121,148 +121,132 @@ fn blend(pixel: &mut [u8], color: [u8; 4]) {
     }
     pixel[3] = out_a as u8;
 }
+// A single fill color over an opaque destination (especially fades and
+// dialog scrims). The inner loop has no branches and fits in 16-bit lanes.
+fn fill_row(row: &mut [u8], color: [u8; 4], opaque: bool) {
+    let a = color[3] as u16;
+    if a == 255 {
+        for px in row.chunks_exact_mut(4) {
+            px.copy_from_slice(&color);
+        }
+    } else if a != 0 && opaque {
+        let [r, g, b, _] = color;
+        let src = [r, g, b, 255].map(|v| v as u16 * a + 127);
+        for px in row.chunks_exact_mut(4) {
+            for i in 0..4 {
+                px[i] = ((src[i] + px[i] as u16 * (255 - a)) / 255) as u8;
+            }
+        }
+    } else if a != 0 {
+        for px in row.chunks_exact_mut(4) {
+            blend(px, color);
+        }
+    }
+}
+
 impl Surface {
-    /// Compare bounded tiles so unchanged board pixels need no filtering.
-    /// Keeping one prior raster costs at most the renderer's fixed budget.
+    /// Update the previous image only within touched tile runs. At native
+    /// size the presented image itself is the previous raster.
     pub fn resolve_changed_into(
         &mut self,
         output: &mut Self,
         previous: &mut Vec<u8>,
-    ) -> Vec<(usize, usize, usize, usize)> {
+    ) -> Vec<PixelRect> {
         self.settle();
-        // Only tiles written since the last resolve can differ from it.
-        let touched = self.touched_since(self.resolved_at);
-        self.resolved_at = Some(mark());
-        if (self.width, self.height) == (output.width, output.height) {
-            // Native-resolution raster: the presented frame is the previous
-            // one, so compare against it and copy only the changed tiles.
-            previous.clear();
-            previous.shrink_to_fit();
-            return self.copy_changed_into(output, &touched);
-        }
-        if previous.len() != self.pixels.len() {
-            self.resolve_into(output);
-            previous.clone_from(&self.pixels);
+        let since = self.resolved_at.replace(mark());
+        let native = (self.width, self.height) == (output.width, output.height);
+        let prior = if native {
+            *previous = Vec::new();
+            &mut output.pixels
+        } else {
+            previous
+        };
+        if since.is_none() || prior.len() != self.pixels.len() {
+            prior.clone_from(&self.pixels);
+            if !native {
+                self.resolve_into(output);
+            }
             return vec![(0, 0, output.width, output.height)];
         }
-        let columns = self.width.div_ceil(TW);
-        let mut dirty = vec![false; columns * self.height.div_ceil(TH)];
+        let touched = |stamp: &Cell<u64>| stamp.get() > since.unwrap_or_default();
+        let full = !damage_tracking();
+        let columns = self.columns();
         let stride = self.width * 4;
-        for (y, (current, prior)) in self
-            .pixels
-            .chunks_exact(stride)
-            .zip(previous.chunks_exact_mut(stride))
-            .enumerate()
-        {
-            let band = &touched[y / TH * columns..(y / TH + 1) * columns];
-            if !band.contains(&true) {
-                continue;
-            }
-            // Most animation rows are identical. One wide comparison replaces
-            // up to dozens of tiny comparisons per unchanged row.
-            if current == prior {
-                continue;
-            }
-            for (x, (current, prior)) in current
-                .chunks(TW * 4)
-                .zip(prior.chunks_mut(TW * 4))
-                .enumerate()
-            {
-                let tile = y / TH * columns + x;
-                if !touched[tile] {
+        let mut regions = Vec::new();
+        let mut count = 0;
+        // A wide row comparison is useful for contiguous damage, but
+        // scanning the whole window for a small animation wastes bandwidth.
+        for (ty, band) in self.stamps.chunks_exact(columns).enumerate() {
+            let y0 = ty * TH;
+            let y1 = (y0 + TH).min(self.height);
+            let mut dirty = [false; 4096 / TW];
+            let mut tx = 0;
+            while tx < columns {
+                if !full && !touched(&band[tx]) {
+                    tx += 1;
                     continue;
                 }
-                if dirty[tile] || current != prior {
-                    dirty[tile] = true;
-                    prior.copy_from_slice(current);
+                let start = tx;
+                while tx < columns && (full || touched(&band[tx])) {
+                    tx += 1;
+                }
+                let x0 = start * TW * 4;
+                let x1 = (tx * TW * 4).min(stride);
+                for y in y0..y1 {
+                    let range = y * stride + x0..y * stride + x1;
+                    let current = &self.pixels[range.clone()];
+                    let old = &mut prior[range];
+                    if current == old {
+                        continue;
+                    }
+                    for ((new, old), changed) in current
+                        .chunks(TW * 4)
+                        .zip(old.chunks_mut(TW * 4))
+                        .zip(&mut dirty[start..tx])
+                    {
+                        if *changed || new != old {
+                            *changed = true;
+                            old.copy_from_slice(new);
+                        }
+                    }
                 }
             }
-        }
-        let mut regions = Vec::new();
-        for y in (0..self.height).step_by(32) {
-            let y1 = (y + 32).min(self.height);
-            let mut column = 0;
-            while column < columns {
-                if dirty[y / 32 * columns + column] {
-                    let x = column * 64;
-                    while column < columns && dirty[y / 32 * columns + column] {
-                        column += 1;
-                    }
-                    let x1 = (column * 64).min(self.width);
-                    regions.push((
-                        (x * output.width / self.width).saturating_sub(2),
-                        (y * output.height / self.height).saturating_sub(2),
+            let mut tx = 0;
+            while tx < columns {
+                if !dirty[tx] {
+                    tx += 1;
+                    continue;
+                }
+                let start = tx;
+                while tx < columns && dirty[tx] {
+                    tx += 1;
+                }
+                count += tx - start;
+                let x0 = start * TW;
+                let x1 = (tx * TW).min(self.width);
+                // Both tile dimensions are even, so 2x2 samples never
+                // straddle tiles. Only general bilinear scaling needs a halo.
+                let rect = if native {
+                    (x0, y0, x1, y1)
+                } else if self.width == 2 * output.width && self.height == 2 * output.height {
+                    (x0 / 2, y0 / 2, x1 / 2, y1 / 2)
+                } else {
+                    (
+                        (x0 * output.width / self.width).saturating_sub(2),
+                        (y0 * output.height / self.height).saturating_sub(2),
                         ((x1 * output.width).div_ceil(self.width) + 2).min(output.width),
                         ((y1 * output.height).div_ceil(self.height) + 2).min(output.height),
-                    ));
-                } else {
-                    column += 1;
-                }
+                    )
+                };
+                regions.push(rect);
             }
         }
-        if !regions.is_empty() {
-            if dirty.iter().filter(|&&tile| tile).count() > dirty.len() / 2 {
-                self.resolve_into(output);
-                regions.clear();
-                regions.push((0, 0, output.width, output.height));
-            } else {
-                self.resolve_regions(output, &regions);
-            }
+        if count > self.stamps.len() / 2 {
+            regions.clear();
+            regions.push((0, 0, output.width, output.height));
         }
-        regions
-    }
-    fn copy_changed_into(
-        &self,
-        output: &mut Self,
-        touched: &[bool],
-    ) -> Vec<(usize, usize, usize, usize)> {
-        let columns = self.width.div_ceil(TW);
-        let mut dirty = vec![false; columns * self.height.div_ceil(TH)];
-        let stride = self.width * 4;
-        for (y, (current, shown)) in self
-            .pixels
-            .chunks_exact(stride)
-            .zip(output.pixels.chunks_exact_mut(stride))
-            .enumerate()
-        {
-            let band = &touched[y / TH * columns..(y / TH + 1) * columns];
-            if !band.contains(&true) || current == shown {
-                continue;
-            }
-            for (x, (current, shown)) in current
-                .chunks(TW * 4)
-                .zip(shown.chunks_mut(TW * 4))
-                .enumerate()
-            {
-                if touched[y / TH * columns + x] && current != shown {
-                    dirty[y / TH * columns + x] = true;
-                    shown.copy_from_slice(current);
-                }
-            }
-        }
-        let count = dirty.iter().filter(|&&d| d).count();
-        if count > dirty.len() / 2 {
-            return vec![(0, 0, self.width, self.height)];
-        }
-        let mut regions = Vec::new();
-        for ty in 0..self.height.div_ceil(TH) {
-            let mut column = 0;
-            while column < columns {
-                if dirty[ty * columns + column] {
-                    let x = column * TW;
-                    while column < columns && dirty[ty * columns + column] {
-                        column += 1;
-                    }
-                    regions.push((
-                        x,
-                        ty * TH,
-                        (column * TW).min(self.width),
-                        ((ty + 1) * TH).min(self.height),
-                    ));
-                } else {
-                    column += 1;
-                }
-            }
+        if !native && !regions.is_empty() {
+            self.resolve_regions(output, &regions);
         }
         regions
     }
@@ -406,15 +390,7 @@ impl Surface {
                     as usize;
                 let row =
                     &mut self.pixels[(y * self.width + inner0) * 4..(y * self.width + inner1) * 4];
-                if fill[3] == 255 {
-                    for px in row.chunks_exact_mut(4) {
-                        px.copy_from_slice(&fill);
-                    }
-                } else if fill[3] > 0 {
-                    for px in row.chunks_exact_mut(4) {
-                        blend(px, fill);
-                    }
-                }
+                fill_row(row, fill, self.opaque);
             }
             for x in (x0..inner0).chain(inner1..x1) {
                 let p = vec2(x as f32 + 0.5, y as f32 + 0.5);
@@ -440,38 +416,57 @@ impl Surface {
         if source.opaque {
             self.pending = None;
             let since = self.base.filter(|&(id, _)| id == source.id).map(|(_, t)| t);
-            let mine = self.touched_since(since);
-            let theirs = source.touched_since(since);
-            let columns = self.columns();
-            if mine.iter().zip(&theirs).filter(|(a, b)| **a || **b).count() * 2 > mine.len() {
+            if let Some(since) = since.filter(|_| damage_tracking()) {
+                // Copy adjacent tiles together, in row order. No temporary
+                // damage masks or full-width reads for sparse changes.
+                let columns = self.columns();
+                let now = CLOCK.load(Ordering::Relaxed);
+                for (ty, (mine, theirs)) in self
+                    .stamps
+                    .chunks_exact(columns)
+                    .zip(source.stamps.chunks_exact(columns))
+                    .enumerate()
+                {
+                    let changed = |tx: usize| mine[tx].get() > since || theirs[tx].get() > since;
+                    let mut tx = 0;
+                    while tx < columns {
+                        if !changed(tx) {
+                            tx += 1;
+                            continue;
+                        }
+                        let x0 = tx * TW;
+                        while tx < columns && changed(tx) {
+                            mine[tx].set(now);
+                            tx += 1;
+                        }
+                        let x1 = (tx * TW).min(self.width);
+                        for y in ty * TH..((ty + 1) * TH).min(self.height) {
+                            let range = (y * self.width + x0) * 4..(y * self.width + x1) * 4;
+                            self.pixels[range.clone()].copy_from_slice(&source.pixels[range]);
+                        }
+                    }
+                }
+            } else {
                 self.pixels.copy_from_slice(&source.pixels);
                 self.stamp_all();
-            } else {
-                // Restore only the tiles either side wrote since the last copy.
-                let stride = self.width * 4;
-                for (tile, _) in mine
-                    .iter()
-                    .zip(&theirs)
-                    .enumerate()
-                    .filter(|(_, (a, b))| **a || **b)
-                {
-                    let (tx, ty) = (tile % columns, tile / columns);
-                    let (x0, x1) = (tx * TW * 4, ((tx + 1) * TW).min(self.width) * 4);
-                    for y in ty * TH..((ty + 1) * TH).min(self.height) {
-                        let row = y * stride;
-                        self.pixels[row + x0..row + x1]
-                            .copy_from_slice(&source.pixels[row + x0..row + x1]);
-                    }
-                    self.stamps[tile].set(CLOCK.load(Ordering::Relaxed));
-                }
             }
             self.base = Some((source.id, mark()));
             self.opaque = true;
             self.painted_bounds.set((0, 0, self.width, self.height));
             return;
         }
-        self.settle();
+        self.blit_band(source, 0, self.height);
+    }
+    pub fn blit_band(&mut self, source: &Self, start: usize, end: usize) {
+        debug_assert_eq!((self.width, self.height), (source.width, source.height));
         let (x0, y0, x1, y1) = source.painted_bounds.get();
+        let (y0, y1) = (y0.max(start), y1.min(end));
+        let (x0, y0) = (x0.max(self.clip.0), y0.max(self.clip.1));
+        let (x1, y1) = (x1.min(self.clip.2), y1.min(self.clip.3));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.settle();
         self.include_bounds(x0, y0, x1, y1);
         for y in y0..y1 {
             let start = (y * self.width + x0) * 4;
@@ -555,13 +550,6 @@ impl Surface {
             s.set(now);
         }
     }
-    /// Tiles written since `since` (all of them for None).
-    fn touched_since(&self, since: Option<u64>) -> Vec<bool> {
-        match since {
-            Some(t) if damage_tracking() => self.stamps.iter().map(|s| s.get() > t).collect(),
-            _ => vec![true; self.stamps.len()],
-        }
-    }
     /// The presented frame no longer matches the last resolve (it was
     /// replaced): compare everything next time.
     pub fn forget_resolved(&mut self) {
@@ -591,7 +579,9 @@ impl Surface {
             // a clipped clear repaints just the clip rectangle
             self.settle();
             let (x0, y0, x1, y1) = self.clip;
-            self.pending = Some((color.bytes(), self.clip));
+            let c = color.bytes();
+            self.opaque &= c[3] == 255;
+            self.pending = Some((c, self.clip));
             self.include_bounds(x0, y0, x1, y1);
             return;
         }
@@ -677,9 +667,8 @@ impl Surface {
             self.opaque = true;
         }
         for y in y0..y1 {
-            for x in x0..x1 {
-                blend(&mut self.pixels[(y * self.width + x) * 4..][..4], c);
-            }
+            let row = &mut self.pixels[(y * self.width + x0) * 4..(y * self.width + x1) * 4];
+            fill_row(row, c, self.opaque);
         }
     }
     pub fn ellipse(&mut self, center: Vec2, rx: f32, ry: f32, color: Color) {
@@ -749,7 +738,13 @@ impl Surface {
             p.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max) + pad,
             p.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max) + pad,
         );
-        let (x0, y0, x1, y1) = self.bounds(lo, hi);
+        let (clip_x, y0, x1, y1) = self.bounds(lo, hi);
+        if clip_x >= x1 || y0 >= y1 {
+            return;
+        }
+        // Keep the same floating-point origin as a full repaint. Starting
+        // edge equations at the clip boundary can round coverage differently.
+        let x0 = lo.x.floor().max(0.0) as usize;
         let solid = colors[0] == colors[1] && colors[1] == colors[2];
         let bytes = colors.map(Color::bytes);
         // Coverage of the pixel whose edge functions are `w`: hard edges
@@ -800,7 +795,7 @@ impl Surface {
                 xs.max(x0 as f32) as usize,
                 (xe.min(x1 as f32)).max(0.0) as usize,
             );
-            if xs >= xe {
+            if xs >= xe || clip_x >= xe {
                 continue;
             }
             for i in 0..3 {
@@ -813,7 +808,7 @@ impl Surface {
             if solid {
                 // Flat fills: a triangle row is one contiguous run. Blend the
                 // anti-aliased fringes, then fill the fully covered middle.
-                let mut a = xs;
+                let mut a = xs.max(clip_x);
                 while a < xe {
                     let c = coverage(at(a));
                     if c >= 1.0 {
@@ -851,7 +846,9 @@ impl Surface {
                 continue;
             }
             for x in xs..xe {
-                let c = if any_aa {
+                let c = if x < clip_x {
+                    0.0
+                } else if any_aa {
                     coverage(weights)
                 } else if (0..3).all(|i| weights[i] > 0.0 || (weights[i] == 0.0 && top_left[i])) {
                     1.0
@@ -929,22 +926,26 @@ impl Surface {
                 });
                 let px = pos.x.round() as isize;
                 let py = pos.y.round() as isize;
+                let x0 = (self.clip.0 as isize - px).clamp(0, w as isize) as usize;
+                let x1 = (self.clip.2 as isize - px).clamp(0, w as isize) as usize;
                 for y in 0..h {
                     let yy = py + y as isize;
                     if yy < self.clip.1 as isize || yy >= self.clip.3 as isize {
                         continue;
                     }
-                    for x in 0..w {
-                        let xx = px + x as isize;
-                        if xx < self.clip.0 as isize || xx >= self.clip.2 as isize {
-                            continue;
+                    if x0 >= x1 {
+                        continue;
+                    }
+                    let offset = (yy as usize * self.width + (px + x0 as isize) as usize) * 4;
+                    let row = &mut self.pixels[offset..offset + (x1 - x0) * 4];
+                    for (dst, &coverage) in
+                        row.chunks_exact_mut(4).zip(&mask[y * w + x0..y * w + x1])
+                    {
+                        if coverage != 0 {
+                            let mut c = bytes;
+                            c[3] = ((c[3] as u16 * coverage as u16 + 127) / 255) as u8;
+                            blend(dst, c);
                         }
-                        let mut c = bytes;
-                        c[3] = ((c[3] as u16 * mask[y * w + x] as u16 + 127) / 255) as u8;
-                        blend(
-                            &mut self.pixels[(yy as usize * self.width + xx as usize) * 4..][..4],
-                            c,
-                        );
                     }
                 }
             }
@@ -966,6 +967,66 @@ mod tests {
             assert_eq!(pixel, [expected[0], expected[1], expected[2], 255]);
         }
     }
+    #[test]
+    fn fast_fills_match_source_over_for_every_alpha() {
+        for alpha in 0..=255 {
+            let color = [243, 83, 7, alpha];
+            for background in [[1, 21, 255, 255], [95, 220, 37, 127]] {
+                let mut expected = background;
+                blend(&mut expected, color);
+                let mut row = background.repeat(101);
+                fill_row(&mut row, color, background[3] == 255);
+                assert_eq!(row, expected.repeat(101));
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_triangles_use_identical_edge_coverage() {
+        let mut full = Surface::new(192, 94);
+        let mut partial = Surface::new(192, 94);
+        let points = [vec2(4.17, 83.3), vec2(191.4, 17.55), vec2(160.67, 55.76)];
+        let red = Color::new(1.0, 0.0, 0.0, 1.0);
+        for colors in [[red; 3], [red, super::super::WHITE, super::super::BLACK]] {
+            full.triangle_aa(points, colors, [true; 3]);
+            for x in (0..192).step_by(7) {
+                partial.set_clip(Some((x, 0, x + 7, 94)));
+                partial.triangle_aa(points, colors, [true; 3]);
+            }
+            assert!(full.pixels == partial.pixels);
+        }
+    }
+
+    #[test]
+    fn sparse_damage_regions_cover_every_changed_output_pixel() {
+        for scale in [1, 2] {
+            let mut s = Surface::new(371 * scale, 79 * scale);
+            let mut dst = Surface::new(371, 79);
+            let mut prev = Vec::new();
+            s.clear(super::super::WHITE);
+            s.resolve_changed_into(&mut dst, &mut prev);
+            let original = dst.pixels.clone();
+            for (x, y) in [(0, 0), (63, 31), (64, 32), (370, 78)] {
+                s.rect(
+                    vec2(x as f32, y as f32) * scale as f32,
+                    vec2(x as f32 + 1.0, y as f32 + 1.0) * scale as f32,
+                    super::super::BLACK,
+                );
+            }
+            let damage = s.resolve_changed_into(&mut dst, &mut prev);
+            let mut shown = original;
+            for (x0, y0, x1, y1) in damage {
+                for y in y0..y1 {
+                    let r = (y * 371 + x0) * 4..(y * 371 + x1) * 4;
+                    shown[r.clone()].copy_from_slice(&dst.pixels[r]);
+                }
+            }
+            s.resolve_into(&mut dst);
+            assert!(shown == dst.pixels);
+            assert!(s.resolve_changed_into(&mut dst, &mut prev).is_empty());
+        }
+    }
+
     #[test]
     fn partial_resolve_matches_full_filter_at_tile_and_window_edges() {
         for (sw, sh, ow, oh) in [(256, 128, 128, 64), (191, 99, 257, 131), (191, 99, 117, 67)] {
